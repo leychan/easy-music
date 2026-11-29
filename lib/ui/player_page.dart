@@ -399,7 +399,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
             ),
             search: _searchOpened ? _buildSection(AppSection.search, desktop: true) : null,
             searchInput: _desktopSearchInput,
-            queue: _queuePanel,
+            queue: (onOpenPlayer) => _queuePanel(onOpenPlayer: onOpenPlayer),
             sidebarActions: [_addMusicMenu(), if (Platform.isLinux) _desktopMenu()],
             onSelect: _selectSection,
             onSearch: (keyword) {
@@ -470,8 +470,9 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     ),
   );
 
-  Widget _queuePanel([VoidCallback? onOpenPlayer]) => _QueuePanel(
+  Widget _queuePanel({VoidCallback? onOpenPlayer, int locateRequest = 0}) => _QueuePanel(
     player: player,
+    locateRequest: locateRequest,
     onSelect: (context, track) => _selectQueueTrack(context, track, onOpenPlayer),
     onRemove: _remove,
     onAddAudio: _pickAudio,
@@ -514,7 +515,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     builder: (context, section, _) => _QueueAwareScaffold(
       section: section,
       onChanged: _selectSection,
-      queue: _queuePanel(),
+      queue: (request) => _queuePanel(locateRequest: request),
       discover: (active) => _buildSection(AppSection.discover, active: active),
       search: _searchOpened ? _buildSection(AppSection.search) : null,
       content: section == AppSection.mine ? _buildSection(section) : null,
@@ -600,7 +601,7 @@ class _QueueAwareScaffold extends StatefulWidget {
 
   final AppSection section;
   final ValueChanged<AppSection> onChanged;
-  final Widget queue;
+  final Widget Function(int locateRequest) queue;
   final Widget Function(bool active) discover;
   final Widget? search;
   final Widget? content;
@@ -629,14 +630,8 @@ class _QueueAwareScaffoldState extends State<_QueueAwareScaffold> {
   static const _queueWidth = 312.0;
   static const _queueInset = 8.0;
 
-  final _queueScroll = ScrollController();
   bool _showQueue = false;
-
-  @override
-  void dispose() {
-    _queueScroll.dispose();
-    super.dispose();
-  }
+  int _queueLocateRequest = 0;
 
   @override
   Widget build(BuildContext context) {
@@ -724,11 +719,7 @@ class _QueueAwareScaffoldState extends State<_QueueAwareScaffold> {
                           color: tablet ? colors.surfaceContainerLow : Colors.transparent,
                           borderRadius: tablet ? BorderRadius.circular(16) : null,
                           clipBehavior: tablet ? Clip.antiAlias : Clip.none,
-                          // 发现页和队列可以同时滚动，各自使用独立的滚动控制器。
-                          child: PrimaryScrollController(
-                            controller: _queueScroll,
-                            child: widget.queue,
-                          ),
+                          child: widget.queue(_queueLocateRequest),
                         ),
                       ),
                   ],
@@ -754,7 +745,10 @@ class _QueueAwareScaffoldState extends State<_QueueAwareScaffold> {
                   selectedIndex: phoneQueue ? _destinations.length : widget.section.index,
                   onDestinationSelected: (index) {
                     if (index == _destinations.length) {
-                      setState(() => _showQueue = true);
+                      setState(() {
+                        _showQueue = true;
+                        _queueLocateRequest++;
+                      });
                     } else {
                       select(index);
                     }
@@ -821,9 +815,10 @@ class _LinkDialogState extends State<_LinkDialog> {
   );
 }
 
-class _QueuePanel extends StatelessWidget {
+class _QueuePanel extends StatefulWidget {
   const _QueuePanel({
     required this.player,
+    required this.locateRequest,
     required this.onSelect,
     required this.onRemove,
     required this.onAddAudio,
@@ -831,13 +826,59 @@ class _QueuePanel extends StatelessWidget {
   });
 
   final Playback player;
+  final int locateRequest;
   final Future<void> Function(BuildContext, Track) onSelect;
   final Future<void> Function(Track) onRemove;
   final VoidCallback onAddAudio;
   final VoidCallback onAddLink;
 
   @override
+  State<_QueuePanel> createState() => _QueuePanelState();
+}
+
+class _QueuePanelState extends State<_QueuePanel> {
+  static const _tilePadding = EdgeInsets.symmetric(horizontal: 8, vertical: 2);
+  final _scroll = ScrollController();
+  final _prototypeKey = GlobalKey();
+
+  @override
+  void initState() {
+    super.initState();
+    _locateCurrentTrack();
+  }
+
+  @override
+  void didUpdateWidget(covariant _QueuePanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.locateRequest != oldWidget.locateRequest) _locateCurrentTrack();
+  }
+
+  void _locateCurrentTrack() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      final player = widget.player;
+      final index = player.uiState.queueIndex;
+      if (index == null || index < 0 || index >= player.tracks.value.length) return;
+      final rowHeight = _prototypeKey.currentContext?.size?.height;
+      if (rowHeight == null) return;
+
+      // 列表只构建可见附近的歌曲，用实际测量的行高直接定位远处的歌曲。
+      final position = _scroll.position;
+      final centered = (index + 0.5) * rowHeight - position.viewportDimension / 2;
+      final offset = centered.clamp(position.minScrollExtent, position.maxScrollExtent);
+      if (offset != position.pixels) _scroll.jumpTo(offset);
+    });
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final player = widget.player;
     final theme = Theme.of(context);
     return ValueListenableBuilder(
       valueListenable: player.tracks,
@@ -854,7 +895,7 @@ class _QueuePanel extends StatelessWidget {
                 title: '播放队列为空',
                 message: '去「发现」播一首，或添加本地音乐。',
                 action: FilledButton.tonalIcon(
-                  onPressed: onAddAudio,
+                  onPressed: widget.onAddAudio,
                   icon: const Icon(Icons.add_rounded),
                   label: const Text('添加本地音乐'),
                 ),
@@ -879,9 +920,17 @@ class _QueuePanel extends StatelessWidget {
               ),
               Expanded(
                 child: Scrollbar(
+                  controller: _scroll,
                   child: ReorderableListView.builder(
+                    scrollController: _scroll,
                     buildDefaultDragHandles: false,
                     padding: pageScrollPadding(context, const EdgeInsets.fromLTRB(10, 0, 10, 12)),
+                    prototypeItem: ListTile(
+                      key: _prototypeKey,
+                      contentPadding: _tilePadding,
+                      title: const Text('歌曲', maxLines: 1),
+                      subtitle: const Text('歌手', maxLines: 1),
+                    ),
                     itemCount: tracks.length,
                     onReorderItem: (from, to) => runPlayerAction(
                       context,
@@ -898,10 +947,7 @@ class _QueuePanel extends StatelessWidget {
                           selectedColor: theme.colorScheme.onPrimaryContainer,
                           selectedTileColor: Colors.transparent,
                           shape: RoundedRectangleBorder(borderRadius: radius),
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 2,
-                          ),
+                          contentPadding: _tilePadding,
                           leading: Cover(
                             url: track.artUri?.toString() ?? '',
                             size: 44,
@@ -922,14 +968,14 @@ class _QueuePanel extends StatelessWidget {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
-                          onTap: () => onSelect(context, track),
+                          onTap: () => widget.onSelect(context, track),
                           trailing: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               IconButton(
                                 tooltip: '从队列移除',
                                 icon: const Icon(Icons.close_rounded),
-                                onPressed: () => onRemove(track),
+                                onPressed: () => widget.onRemove(track),
                               ),
                               if (tracks.length > 1)
                                 ReorderableDragStartListener(

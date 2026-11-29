@@ -64,9 +64,21 @@ abstract class GeneratePlaybackNotificationAudioService extends DefaultTask {
             }
         }''')
 
+        replaceOnce('''        } else if (processingState != AudioProcessingState.idle && notificationChanged) {
+            updateNotification();''', '''        } else if (processingState != AudioProcessingState.idle && (notificationChanged
+                || (showNotificationBeforePlayback && !notificationCreated
+                    && oldProcessingState == AudioProcessingState.idle))) {
+            updateNotification();''')
+
         replaceOnce('''    private void updateNotification() {
         if (notificationCreated) {''', '''    private void updateNotification() {
-        if (notificationCreated || showNotificationBeforePlayback) {''')
+        if (notificationCreated || (showNotificationBeforePlayback
+                && processingState != AudioProcessingState.idle && mediaMetadata != null)) {
+            // 冷启动恢复队列时也要激活会话，让系统媒体按钮能找到播放器。
+            if (!mediaSession.isActive()) {
+                mediaSession.setSessionActivity(contentIntent);
+                activateMediaSession();
+            }''')
 
         replaceOnce('''        if (config.androidStopForegroundOnPause) {
             exitForegroundState();

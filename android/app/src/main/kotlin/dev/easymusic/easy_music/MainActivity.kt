@@ -9,14 +9,20 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import com.ryanheise.audioservice.AudioService
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.io.IOException
+
+class UpdateFileProvider : FileProvider()
 
 class MainActivity : AudioServiceActivity() {
     private var notificationPermissionResult: MethodChannel.Result? = null
     private var microphonePermissionResult: MethodChannel.Result? = null
+    private var pendingUpdateInstall: Pair<File, MethodChannel.Result>? = null
     private var stemPlugin: StemPlugin? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -65,6 +71,10 @@ class MainActivity : AudioServiceActivity() {
                         }
                         return@setMethodCallHandler
                     }
+                    "installUpdate" -> {
+                        installUpdate(call.argument("path"), call.argument("version"), result)
+                        return@setMethodCallHandler
+                    }
                     "quit" -> finishAndRemoveTask()
                     else -> {
                         result.notImplemented()
@@ -81,6 +91,71 @@ class MainActivity : AudioServiceActivity() {
     override fun onPostResume() {
         super.onPostResume()
         AudioService.showPlaybackNotification()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun installUpdate(path: String?, version: String?, result: MethodChannel.Result) {
+        if (pendingUpdateInstall != null) {
+            result.error("UPDATE_PENDING", "An update is already pending", null)
+            return
+        }
+        try {
+            val file = path?.let { File(it).canonicalFile }
+            if (version.isNullOrEmpty() || file == null || !file.isFile ||
+                file.parentFile != File(cacheDir, "updates").canonicalFile
+            ) {
+                result.error("INVALID_APK", "Update APK is missing", null)
+                return
+            }
+            val archived = packageManager.getPackageArchiveInfo(file.path, 0)
+            // 只交给系统安装本应用的指定版本。Android 会校验签名并弹出安装确认。
+            if (archived == null || archived.packageName != packageName || archived.versionName != version) {
+                result.error("INVALID_APK", "APK does not match the Easy Music release", null)
+                return
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                startActivityForResult(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.fromParts("package", packageName, null)),
+                    UPDATE_INSTALL_PERMISSION_REQUEST
+                )
+                pendingUpdateInstall = file to result
+                return
+            }
+            openUpdateInstaller(file, result)
+        } catch (error: IOException) {
+            result.error("INVALID_APK", error.message, null)
+        } catch (error: ActivityNotFoundException) {
+            result.error("NO_HANDLER", error.message, null)
+        } catch (error: SecurityException) {
+            result.error("INSTALL_FAILED", error.message, null)
+        }
+    }
+
+    private fun openUpdateInstaller(file: File, result: MethodChannel.Result) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.updates", file)
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            })
+            result.success(true)
+        } catch (error: RuntimeException) {
+            result.error("INSTALL_FAILED", error.message, null)
+        }
+    }
+
+    @Deprecated("Used for the system's per-app install permission")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != UPDATE_INSTALL_PERMISSION_REQUEST) return
+        val (file, result) = pendingUpdateInstall ?: return
+        pendingUpdateInstall = null
+        // 部分系统设置页不返回 RESULT_OK，回到应用后以实际授权状态为准。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
+            openUpdateInstaller(file, result)
+        } else {
+            result.success(false)
+        }
     }
 
     override fun onStart() {
@@ -145,11 +220,14 @@ class MainActivity : AudioServiceActivity() {
         notificationPermissionResult = null
         microphonePermissionResult?.success(false)
         microphonePermissionResult = null
+        pendingUpdateInstall?.second?.success(false)
+        pendingUpdateInstall = null
         super.onDestroy()
     }
 
     private companion object {
         const val PLAYBACK_NOTIFICATION_REQUEST = 137
         const val KARAOKE_MICROPHONE_REQUEST = 138
+        const val UPDATE_INSTALL_PERMISSION_REQUEST = 139
     }
 }

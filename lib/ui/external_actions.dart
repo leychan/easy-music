@@ -18,6 +18,13 @@ Future<void> quitDesktopApp() => _desktop.invokeMethod<void>('quit');
 
 Future<void> quitAndroidApp() => _external.invokeMethod<void>('quit');
 
+Future<bool> installAndroidUpdate(String path, String version) async =>
+    await _external.invokeMethod<bool>('installUpdate', {
+      'path': path,
+      'version': version,
+    }) ??
+    false;
+
 Future<void> updateTrayPlayback({
   required String? title,
   required bool playing,

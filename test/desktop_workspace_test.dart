@@ -262,6 +262,46 @@ void main() {
     return player;
   }
 
+  testWidgets('点击队列标签定位远处的当前歌曲，再点可回到新曲目', (tester) async {
+    final player = await mount(
+      tester, TargetPlatform.android, const Size(390, 760), emptyQueue: true,
+    );
+    player.tracks.value = [
+      for (var index = 0; index < 200; index++)
+        Track(
+          id: 'queue-$index',
+          title: '队列歌曲 $index',
+          source: Uri.parse('https://example.org/$index.mp3'),
+        ),
+    ];
+    final tab = find.widgetWithText(NavigationDestination, '队列');
+    final list = find.byType(ReorderableListView);
+    Finder queueTile(int index) => find.descendant(
+      of: list, matching: find.widgetWithText(ListTile, '队列歌曲 $index'),
+    );
+    void expectVisible(int index) {
+      final tile = queueTile(index);
+      expect(tester.widget<ListTile>(tile).selected, isTrue);
+      final viewport = tester.getRect(list);
+      final row = tester.getRect(tile);
+      expect(row.top, greaterThanOrEqualTo(viewport.top));
+      expect(row.bottom, lessThanOrEqualTo(viewport.bottom));
+    }
+
+    player.playbackState.add(PlaybackState(queueIndex: 199));
+    await tester.tap(tab);
+    await tester.pumpAndSettle();
+    expectVisible(199);
+
+    // 自动切歌不能打断用户浏览队列，重新点击标签才重新定位。
+    player.playbackState.add(PlaybackState(queueIndex: 50));
+    await tester.pumpAndSettle();
+    expect(queueTile(50), findsNothing);
+    await tester.tap(tab);
+    await tester.pumpAndSettle();
+    expectVisible(50);
+  });
+
   testWidgets('滚动队列时，当前歌曲的玻璃背景留在列表内', (tester) async {
     final player = await mount(
       tester, TargetPlatform.android, const Size(390, 760), emptyQueue: true,
