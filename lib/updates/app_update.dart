@@ -34,7 +34,7 @@ class UpdateAsset {
   final String digest;
 }
 
-/// 查询 GitHub 正式版，直连失败时依次尝试镜像。
+/// 优先通过镜像查询 GitHub 正式版，镜像失败后再直连。
 Future<AppUpdate?> checkAppUpdate(
   String installedVersion, {
   http.Client? client,
@@ -208,8 +208,8 @@ Future<T> _tryUpdateSources<T>(
   Future<T> Function(Uri source) attempt,
 ) async {
   final sources = [
-    direct,
     for (final mirror in _updateMirrors) Uri.parse('https://$mirror/$direct'),
+    direct,
   ];
   for (final source in sources) {
     try {

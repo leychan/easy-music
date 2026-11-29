@@ -84,13 +84,13 @@ void main() {
     );
   });
 
-  test('直连受限且首个镜像响应无效时从第二个镜像查询', () async {
+  test('优先通过镜像查询，两个镜像都失败时直连 GitHub', () async {
     final requests = <String>[];
     final client = MockClient((request) async {
       requests.add(request.url.toString());
       return switch (request.url.host) {
-        'api.github.com' => http.Response('{}', 403),
         'gh-proxy.org' => http.Response('<html>Mirror error</html>', 200),
+        'gh-proxy.com' => http.Response('{}', 403),
         _ => _releaseResponse('v0.1.10', [_apkName]),
       };
     });
@@ -103,13 +103,13 @@ void main() {
       'https://github.com/leychan/easy-music/releases/tag/v0.1.10',
     );
     expect(requests, [
-      _latest,
       'https://gh-proxy.org/$_latest',
       'https://gh-proxy.com/$_latest',
+      _latest,
     ]);
   });
 
-  test('下载校验损坏的内容后切换镜像，并保留已有同名文件', () async {
+  test('优先从镜像下载，校验失败后切换镜像并保留已有同名文件', () async {
     final update = await checkAppUpdate(
       '0.1.9',
       client: _release('v0.1.10', assets: [_apkName]),
@@ -129,7 +129,7 @@ void main() {
       createClient: () => MockClient((request) async {
         sources.add(request.url.toString());
         return http.Response(
-          request.url.host == 'github.com'
+          request.url.host == 'gh-proxy.org'
               ? 'x' * _assetBody.length
               : _assetBody,
           200,
@@ -137,7 +137,10 @@ void main() {
       }),
     );
 
-    expect(sources, ['${asset.url}', 'https://gh-proxy.org/${asset.url}']);
+    expect(sources, [
+      'https://gh-proxy.org/${asset.url}',
+      'https://gh-proxy.com/${asset.url}',
+    ]);
     expect(progress, [null, 1.0, null, 1.0]);
     expect(await existing.readAsString(), 'existing');
     expect(await file.readAsString(), _assetBody);
