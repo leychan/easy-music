@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' show ImageFilter;
 
@@ -37,31 +38,52 @@ Future<void> showNowPlaying(
   );
 }
 
-/// 点歌成功后打开播放页，取址失败时在原列表显示提示。
+/// 点歌时先打开播放页，取址和音频准备在页面打开后完成。
 Future<void> playSongFromList(
   BuildContext context, {
   required String trackId,
+  required String title,
   required Playback player,
   required MusicLibrary library,
   required Future<PlaybackOutcome> Function() play,
   bool openPlayer = true,
   VoidCallback? onOpenPlayer,
 }) async {
+  bool sourceIsVisible() => context.mounted &&
+      ModalRoute.isCurrentOf(context) != false &&
+      TickerMode.getValuesNotifier(context).value.enabled;
+
   final current = player.trackPlayback;
-  final outcome = openPlayer && current.playing && current.trackId == trackId
-      ? const PlaybackOutcome.started()
-      : await play();
-  // 手机和桌面都会保留隐藏的标签页，切走后不让迟到的点播弹出新页面。
-  if (!context.mounted || ModalRoute.isCurrentOf(context) == false ||
-      !TickerMode.getValuesNotifier(context).value.enabled) {
-    return;
+  final notify = musicNoticeFor(context);
+  final request = openPlayer && current.playing && current.trackId == trackId
+      ? null
+      : Future<PlaybackOutcome>.microtask(play);
+  Route<void>? destination;
+  var openedExistingPlayer = false;
+  if (openPlayer && sourceIsVisible()) {
+    if (onOpenPlayer != null) {
+      onOpenPlayer();
+      openedExistingPlayer = true;
+    } else {
+      destination = NowPlayingPage.route(
+        player: player,
+        library: library,
+        openingSong: request == null ? null : (title: title, result: request),
+      );
+      unawaited(Navigator.of(context).push<void>(destination));
+    }
   }
-  if (outcome.notice case final notice?) showMusicNotice(context, notice);
-  if (!outcome.ok || !openPlayer) return;
-  if (onOpenPlayer != null) {
-    onOpenPlayer();
-  } else {
-    await showNowPlaying(context, player: player, library: library);
+
+  if (request == null) return;
+  PlaybackOutcome outcome;
+  try {
+    outcome = await request;
+  } on Exception {
+    outcome = const PlaybackOutcome.failed('无法完成播放操作，请重试。');
+  }
+  if (outcome.notice case final notice?
+      when destination?.isCurrent == true || openedExistingPlayer || sourceIsVisible()) {
+    notify(notice);
   }
 }
 
@@ -72,11 +94,13 @@ class NowPlayingPage extends StatelessWidget {
     required this.player,
     required this.library,
     this.showLyrics = false,
+    this.openingSong,
   });
 
   final Playback player;
   final MusicLibrary library;
   final bool showLyrics;
+  final ({String title, Future<PlaybackOutcome> result})? openingSong;
 
   static const routeName = '/now-playing';
 
@@ -84,12 +108,14 @@ class NowPlayingPage extends StatelessWidget {
     required Playback player,
     required MusicLibrary library,
     bool showLyrics = false,
+    ({String title, Future<PlaybackOutcome> result})? openingSong,
   }) => MaterialPageRoute<void>(
     settings: const RouteSettings(name: routeName),
     builder: (_) => NowPlayingPage(
       player: player,
       library: library,
       showLyrics: showLyrics,
+      openingSong: openingSong,
     ),
   );
 
@@ -99,11 +125,19 @@ class NowPlayingPage extends StatelessWidget {
     final theme = Theme.of(context);
     final mobile =
         !inWorkspace && theme.platform != TargetPlatform.linux;
-    final stage = _NowPlayingStage(
+    Widget buildStage([String? openingTitle]) => _NowPlayingStage(
       player: player,
       library: library,
       mobile: mobile,
       showLyrics: showLyrics,
+      openingTitle: openingTitle,
+    );
+    final pending = openingSong;
+    final stage = pending == null ? buildStage() : FutureBuilder<PlaybackOutcome>(
+      future: pending.result,
+      builder: (context, snapshot) => buildStage(
+        snapshot.connectionState == ConnectionState.done ? null : pending.title,
+      ),
     );
     if (inWorkspace) return stage;
     final page = Scaffold(body: stage);
@@ -131,12 +165,14 @@ class _NowPlayingStage extends StatefulWidget {
     required this.library,
     required this.mobile,
     required this.showLyrics,
+    this.openingTitle,
   });
 
   final Playback player;
   final MusicLibrary library;
   final bool mobile;
   final bool showLyrics;
+  final String? openingTitle;
 
   @override
   State<_NowPlayingStage> createState() => _NowPlayingStageState();
@@ -149,6 +185,7 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
 
   @override
   Widget build(BuildContext context) {
+    final openingTitle = widget.openingTitle;
     final theme = Theme.of(context);
     final colors = theme.brightness == Brightness.dark
         ? ColorScheme.fromSeed(
@@ -179,7 +216,9 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
         builder: (context, snapshot) {
           final state = snapshot.requireData;
           final index = state.queueIndex;
-          final track = index == null ? null : tracks.elementAtOrNull(index);
+          final track = openingTitle != null || index == null
+              ? null
+              : tracks.elementAtOrNull(index);
           final artist = track?.artist.trim() ?? '';
           final artists = {
             for (final name in artist.split('、').map((name) => name.trim()))
@@ -283,7 +322,7 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                                         children: [
                                           Flexible(
                                             child: artistLink(
-                                              track?.title ?? '尚未选择音乐',
+                                              openingTitle ?? track?.title ?? '尚未选择音乐',
                                               stageTheme
                                                   .textTheme
                                                   .titleLarge
@@ -323,23 +362,32 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                                 ],
                               ),
                             ),
-                            Expanded(
-                              child: _NowPlaying(
-                                track: track,
-                                artwork: artwork,
-                                playing: state.playing,
-                                player: player,
-                                onPickLyrics: _pickLyrics,
-                                onLoadOnlineLyrics: _loadOnlineLyrics,
-                                onToggleLyrics: toggleLyrics,
-                                mobile: widget.mobile,
-                                wide: wide,
-                                showLyrics: showLyrics,
-                                safeAreaHeight: constraints.maxHeight,
-                                options: optionsOnLeft ? optionBar : null,
+                            if (openingTitle != null)
+                              const Expanded(
+                                child: Center(
+                                  child: CircularProgressIndicator(
+                                    semanticsLabel: '正在准备播放',
+                                  ),
+                                ),
+                              )
+                            else
+                              Expanded(
+                                child: _NowPlaying(
+                                  track: track,
+                                  artwork: artwork,
+                                  playing: state.playing,
+                                  player: player,
+                                  onPickLyrics: _pickLyrics,
+                                  onLoadOnlineLyrics: _loadOnlineLyrics,
+                                  onToggleLyrics: toggleLyrics,
+                                  mobile: widget.mobile,
+                                  wide: wide,
+                                  showLyrics: showLyrics,
+                                  safeAreaHeight: constraints.maxHeight,
+                                  options: optionsOnLeft ? optionBar : null,
+                                ),
                               ),
-                            ),
-                            if (!optionsOnLeft) optionBar,
+                            if (openingTitle == null && !optionsOnLeft) optionBar,
                           ],
                         );
                       },

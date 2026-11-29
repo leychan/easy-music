@@ -31,6 +31,7 @@ class DesktopWorkspace extends StatefulWidget {
     required this.section,
     required this.discover,
     required this.search,
+    required this.searchInput,
     required this.queue,
     required this.sidebarActions,
     required this.onSelect,
@@ -45,6 +46,7 @@ class DesktopWorkspace extends StatefulWidget {
   final AppSection section;
   final Widget discover;
   final Widget? search;
+  final TextEditingController searchInput;
   final Widget Function(VoidCallback onOpenPlayer) queue;
   final List<Widget> sidebarActions;
   final ValueChanged<AppSection> onSelect;
@@ -55,7 +57,7 @@ class DesktopWorkspace extends StatefulWidget {
 }
 
 class _DesktopWorkspaceState extends State<DesktopWorkspace> {
-  final _search = TextEditingController();
+  TextEditingController get _search => widget.searchInput;
   final _searchFocus = FocusNode();
   final _contentNavigator = GlobalKey<NavigatorState>();
   late final _contentObserver = _ContentObserver(_updatePlayerBar);
@@ -79,7 +81,6 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace> {
   @override
   void dispose() {
     widget.account.removeListener(_accountChanged);
-    _search.dispose();
     _searchFocus.dispose();
     super.dispose();
   }
@@ -111,7 +112,12 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace> {
     final keyword = text.trim();
     if (keyword.isEmpty) return;
     _submittedSearches++;
-    _search.text = keyword;
+    if (_search.text != keyword) {
+      _search.value = TextEditingValue(
+        text: keyword,
+        selection: TextSelection.collapsed(offset: keyword.length),
+      );
+    }
     _searchFocus.unfocus();
     _selectSection(AppSection.search);
     widget.onSearch(keyword);
@@ -398,17 +404,18 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace> {
                       return const <String>[];
                     }
                   },
-                  fieldViewBuilder:
-                      (context, controller, focusNode, submitOption) =>
-                          TextField(
+                  fieldViewBuilder: (context, controller, focusNode, submitOption) =>
+                      ValueListenableBuilder<TextEditingValue>(
+                        valueListenable: controller,
+                        builder: (context, input, _) => TextField(
                             controller: controller,
                             focusNode: focusNode,
                             textInputAction: TextInputAction.search,
                             onSubmitted: (value) {
-                      final before = _submittedSearches;
+                              final before = _submittedSearches;
                               submitOption();
                               // 有高亮联想项时交给 Autocomplete，否则提交输入的原词。
-                      if (_submittedSearches == before) _submit(value);
+                              if (_submittedSearches == before) _submit(value);
                             },
                             decoration: InputDecoration(
                               hintText: '搜索歌曲、歌手、专辑',
@@ -419,6 +426,11 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace> {
                                   size: 20,
                                 ),
                                 onPressed: () => _submit(controller.text),
+                              ),
+                              suffixIcon: input.text.isEmpty ? null : IconButton(
+                                tooltip: '清空',
+                                icon: const Icon(Icons.close_rounded, size: 20),
+                                onPressed: controller.clear,
                               ),
                               filled: true,
                               fillColor: colors.surfaceContainerHighest
@@ -437,6 +449,7 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace> {
                               ),
                             ),
                           ),
+                      ),
                   optionsViewBuilder: (context, onSelected, words) => Align(
                     alignment: Alignment.topLeft,
                     child: Material(

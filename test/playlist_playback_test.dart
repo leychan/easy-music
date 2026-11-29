@@ -18,6 +18,7 @@ import 'package:easy_music/player/track.dart';
 import 'package:easy_music/ui/artist_page.dart';
 import 'package:easy_music/ui/cover.dart';
 import 'package:easy_music/ui/discover_page.dart';
+import 'package:easy_music/ui/glass_surface.dart';
 import 'package:easy_music/ui/mini_player_bar.dart';
 import 'package:easy_music/ui/mv_player_page.dart';
 import 'package:easy_music/ui/now_playing.dart';
@@ -68,6 +69,11 @@ void main() {
 
   Finder button(Song song, String tooltip) => find.descendant(
     of: row(song), matching: find.byTooltip(tooltip),
+  );
+
+  Finder activeGlass(Song song) => find.ancestor(
+    of: find.text(song.title),
+    matching: find.byWidgetPredicate((widget) => widget is GlassHighlight && widget.enabled),
   );
 
   Future<void> finishPlayingTransition(WidgetTester tester) async {
@@ -439,20 +445,23 @@ void main() {
     final pending = Completer<SongUrl?>();
     library.firstRequest = pending.future;
     await tester.tap(find.text(_first.title));
-    await tester.pump();
-    expect(tester.widget<SongTile>(row(_first)).loading, isTrue);
-    await tester.tap(find.text(_first.title));
+    await finishPlayingTransition(tester);
+    expect(find.byType(NowPlayingPage), findsOneWidget);
+    expect(find.text(_first.title), findsOneWidget);
+    expect(find.bySemanticsLabel('正在准备播放'), findsOneWidget);
+    expect(player.trackPlayback.trackId, queued.id);
     expect(library.requested, [_first.id]);
 
     pending.complete(_url);
     await finishPlayingTransition(tester);
-    expect(find.byType(NowPlayingPage), findsOneWidget);
+    expect(find.bySemanticsLabel('正在准备播放'), findsNothing);
     expect(find.text(_first.title), findsOneWidget);
     expect(player.tracks.value.map((track) => track.id), [queued.id, _first.id]);
     await tester.tap(find.byTooltip('返回播放器'));
     await tester.pumpAndSettle();
     expect(tester.widget<SongTile>(row(_first)).selected, isTrue);
     expect(button(_first, '暂停'), findsOneWidget);
+    expect(activeGlass(_first), findsOneWidget);
 
     await tester.tap(button(_first, '暂停'));
     await tester.pumpAndSettle();
@@ -472,6 +481,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<SongTile>(row(_first)).selected, isFalse);
     expect(tester.widget<SongTile>(row(_second)).selected, isTrue);
+    expect(activeGlass(_first), findsNothing);
+    expect(activeGlass(_second), findsOneWidget);
   });
 
   testWidgets('歌曲菜单追加到队尾，保留选曲并提示重复和不可播放的歌曲', (tester) async {
@@ -510,13 +521,15 @@ void main() {
     expect(player.tracks.value.map((track) => track.id), [queued.id, _first.id]);
   });
 
-  testWidgets('取不到地址留在歌单，播放全部从可播歌曲打开 Android 播放页', (tester) async {
+  testWidgets('取不到地址在播放页提示，播放全部从可播歌曲打开 Android 播放页', (tester) async {
     final (player, _) = await mount(tester, TargetPlatform.android, [_unavailable, _second]);
     await player.playTracks([Track.online('old', 'https://example.org/old.mp3')]);
     await tester.tap(button(_unavailable, '播放'));
     await tester.pumpAndSettle();
-    expect(find.byType(NowPlayingPage), findsNothing);
+    expect(find.byType(NowPlayingPage), findsOneWidget);
     expect(find.text('酷狗暂未返回可播放的地址，请稍后重试。'), findsOneWidget);
+    await tester.tap(find.byTooltip('返回播放器'));
+    await tester.pumpAndSettle();
     expect(tester.widget<SongTile>(row(_unavailable)).selected, isFalse);
 
     await tester.tap(find.byTooltip('播放全部'));
@@ -525,6 +538,37 @@ void main() {
     expect(find.byTooltip('返回播放器'), findsOneWidget);
     expect(find.text(_second.title), findsOneWidget);
     expect(player.tracks.value.map((track) => track.id), [_second.id]);
+  });
+
+  testWidgets('点击发现页横向歌曲时取址未完成也会打开播放页', (tester) async {
+    final store = SessionStore(':memory:');
+    final account = Account();
+    final player = _TestPlayer(store);
+    final pending = Completer<SongUrl?>();
+    final library = _TestLibrary(account)
+      ..daily = [_first]
+      ..firstRequest = pending.future;
+    addTearDown(store.close);
+    addTearDown(account.dispose);
+    addTearDown(library.dispose);
+    await tester.pumpWidget(MaterialApp(
+      theme: ThemeData(platform: TargetPlatform.android),
+      home: Scaffold(body: DiscoverPage(library: library, player: player, userid: null)),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(_first.title));
+    await finishPlayingTransition(tester);
+    expect(find.byType(NowPlayingPage), findsOneWidget);
+    expect(find.text(_first.title), findsOneWidget);
+    expect(find.bySemanticsLabel('正在准备播放'), findsOneWidget);
+
+    pending.complete(_url);
+    await finishPlayingTransition(tester);
+    expect(player.trackPlayback.trackId, _first.id);
+    expect(find.bySemanticsLabel('正在准备播放'), findsNothing);
+    await tester.tap(find.byTooltip('返回播放器'));
+    await tester.pumpAndSettle();
+    expect(activeGlass(_first), findsOneWidget);
   });
 
   testWidgets('发现页重开先显示上次结果，原位替换成功的列表并保留刷新失败的列表', (tester) async {
@@ -713,9 +757,11 @@ void main() {
 
     await tester.tap(find.text(_first.title));
     await tester.pumpAndSettle();
-    expect(find.byType(NowPlayingPage), findsNothing);
+    expect(find.byType(NowPlayingPage), findsOneWidget);
     expect(find.text('请先登录酷狗账号后再播放。'), findsOneWidget);
     expect(player.trackPlayback.trackId, _second.id);
+    await tester.tap(find.byTooltip('返回播放器'));
+    await tester.pumpAndSettle();
 
     library.firstRequest = null;
     await tester.tap(find.text(_first.title));
@@ -968,10 +1014,20 @@ void main() {
     expect(mvTheme.brightness, Brightness.dark);
     Finder inMv(Finder matching) => find.descendant(of: mvPage, matching: matching);
     expect(inMv(find.byType(AppBar)), findsNothing);
-    expect(inMv(find.byType(IconButton)), findsOneWidget);
+    expect(inMv(find.byTooltip('横屏播放')), findsNothing);
+    expect(inMv(find.byType(Slider)).hitTestable(), findsNothing);
     final title = tester.getCenter(inMv(find.text(hit.title)));
     final artist = tester.getCenter(inMv(find.text(hit.subtitle)));
     final video = tester.getCenter(inMv(find.byType(CircularProgressIndicator)));
+    await tester.tapAt(video);
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tapAt(video);
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(inMv(find.byTooltip('横屏播放')), findsNothing);
+
+    await tester.tapAt(video);
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(inMv(find.byTooltip('横屏播放')), findsOneWidget);
     final progress = tester.getCenter(inMv(find.byType(Slider)));
     expect(title.dx, closeTo(210, 1));
     expect(artist.dx, closeTo(title.dx, 1));

@@ -157,7 +157,7 @@ class _SlidingGlassHighlightState
           child: Transform.scale(
             scaleX: 1 + 0.12 * stretch,
             scaleY: 1 - 0.06 * stretch,
-            child: _GlassHighlight(radius: widget.radius),
+            child: GlassHighlight(radius: widget.radius),
           ),
         ),
       ),
@@ -193,7 +193,7 @@ class GlassTabSelection extends StatelessWidget {
               opacity: selected ? 1 : 0,
               duration: _selectionDuration(context),
               curve: Curves.easeOutCubic,
-              child: _GlassHighlight(radius: radius),
+              child: GlassHighlight(radius: radius),
             ),
           ),
           child,
@@ -207,43 +207,3 @@ Duration _selectionDuration(BuildContext context) =>
     MediaQuery.disableAnimationsOf(context)
     ? Duration.zero
     : const Duration(milliseconds: 320);
-
-/// 斜向亮面带出折光感，底边用更深的主题色勾出玻璃边缘。
-class _GlassHighlight extends StatelessWidget {
-  const _GlassHighlight({required this.radius});
-
-  final BorderRadius radius;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
-    final light = colors.brightness == Brightness.light;
-    final tint = Color.lerp(colors.primaryContainer, colors.primary, 0.23)!;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: radius,
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          stops: const [0, 0.43, 0.78, 1],
-          colors: [
-            Color.lerp(tint, Colors.white, light ? 0.76 : 0.30)!,
-            tint.withValues(alpha: 0.65),
-            colors.primaryContainer.withValues(alpha: 0.84),
-            tint,
-          ],
-        ),
-        border: Border.all(
-          color: Colors.white.withValues(alpha: light ? 0.70 : 0.30),
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: colors.primary.withValues(alpha: light ? 0.24 : 0.20),
-            blurRadius: 7,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
-    );
-  }
-}

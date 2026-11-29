@@ -21,4 +21,4 @@
 
 ## 安卓打包后覆盖安装
 
-Android APK 构建成功并核对产物后，运行 `adb devices -l` 检查手机是否已连接。发现状态为 `device` 的目标手机时，直接运行 `adb -s <设备序列号> install -r build/app/outputs/flutter-apk/app-release.apk`，保留应用数据。没有可用手机时跳过安装。回复中说明安装是否成功，或说明手机拒绝安装等阻碍。
+Android APK 构建成功并核对产物后，运行 `adb devices -l` 检查手机是否已连接, 或者检测一下adb无线调试连接。发现状态为 `device` 的目标手机时，直接运行 `adb -s <设备序列号> install -r build/app/outputs/flutter-apk/app-release.apk`，保留应用数据。没有可用手机时跳过安装。回复中说明安装是否成功，或说明手机拒绝安装等阻碍。

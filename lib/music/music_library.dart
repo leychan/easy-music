@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io' show File;
 
 import 'package:audio_service/audio_service.dart' show MediaItem;
@@ -39,12 +40,17 @@ class ResolvedTrack {
 /// 界面上所有与酷狗内容相关的动作都经过这里，好处是「取播放地址」这条最容
 /// 易失败的链路只有一个实现，缓存与错误文案也只有一份。
 class MusicLibrary extends ChangeNotifier {
-  MusicLibrary(this._account, {SessionStore? store}) : discoverCache = DiscoverCache(store) {
+  MusicLibrary(this._account, {SessionStore? store})
+    : _store = store, discoverCache = DiscoverCache(store) {
     _account.addListener(_onAccountChanged);
   }
 
   final Account _account;
+  final SessionStore? _store;
   final DiscoverCache discoverCache;
+  static const _searchHistoryKey = 'search_history';
+  static const _searchHistoryLimit = 20;
+  late List<String> _searchHistory = _readSearchHistory();
 
   /// 搜索结果缓存的条数上限，避免长时间滚动把内存吃满。
   static const _cacheLimit = 400;
@@ -85,6 +91,35 @@ class MusicLibrary extends ChangeNotifier {
       _favoritesLoaded = false;
       notifyListeners();
       unawaited(loadFavorites());
+    }
+  }
+
+  List<String> get searchHistory => _searchHistory;
+
+  List<String> _readSearchHistory() {
+    try {
+      final value = jsonDecode(_store?.readPreference(_searchHistoryKey) ?? '[]');
+      if (value is List) {
+        return List.unmodifiable(value.whereType<String>().take(_searchHistoryLimit));
+      }
+    } on Exception {
+      // 历史记录不可读取时仍然可以正常搜索。
+    }
+    return const [];
+  }
+
+  void rememberSearch(String keyword) {
+    final key = keyword.toLowerCase();
+    final previous = searchHistory;
+    if (previous.firstOrNull == keyword) return;
+    _searchHistory = List.unmodifiable([
+      keyword,
+      ...previous.where((word) => word.toLowerCase() != key).take(_searchHistoryLimit - 1),
+    ]);
+    try {
+      _store?.savePreference(_searchHistoryKey, jsonEncode(_searchHistory));
+    } on Exception {
+      // 本次运行仍然能使用内存中的历史记录。
     }
   }
 

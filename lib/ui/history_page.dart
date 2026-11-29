@@ -28,6 +28,7 @@ class _HistoryPageState extends State<HistoryPage> {
       await playSongFromList(
         context,
         trackId: track.id,
+        title: track.title,
         player: widget.player,
         library: widget.library,
         play: () => widget.library.replay(track, widget.player),

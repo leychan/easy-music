@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../music/song.dart';
 import 'cover.dart';
+import 'glass_surface.dart';
 
 /// 歌曲列表项。搜索结果、歌单、排行榜都用同一个样子，
 /// 只有 [index] 存在时才显示序号（单曲结果没有顺序含义）。
@@ -32,20 +33,25 @@ class SongTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final radius = BorderRadius.circular(12);
     final muted = theme.textTheme.labelSmall?.copyWith(
-      color: theme.colorScheme.onSurfaceVariant,
+      color: selected ? colors.onPrimaryContainer.withValues(alpha: 0.82) : colors.onSurfaceVariant,
     );
-    return ListTile(
+    final tile = ListTile(
       selected: selected,
-      selectedTileColor: theme.colorScheme.secondaryContainer,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      selectedColor: colors.onPrimaryContainer,
+      selectedTileColor: Colors.transparent,
+      shape: RoundedRectangleBorder(borderRadius: radius),
       contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
       leading: _leading(theme),
       title: Text(
         song.title,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodyLarge,
+        style: selected
+            ? theme.textTheme.bodyLarge?.copyWith(color: colors.onPrimaryContainer)
+            : theme.textTheme.bodyLarge,
       ),
       subtitle: Text(
         [
@@ -83,6 +89,11 @@ class SongTile extends StatelessWidget {
           ?trailing,
         ],
       ),
+    );
+    return GlassHighlight(
+      radius: radius,
+      enabled: selected,
+      child: Material(type: MaterialType.transparency, child: tile),
     );
   }
 

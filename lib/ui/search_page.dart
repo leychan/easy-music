@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:material_ui/material_ui.dart';
 
@@ -41,20 +40,23 @@ class SearchPage extends StatefulWidget {
     required this.library,
     required this.player,
     this.desktopSearch,
+    this.desktopInput,
   });
 
   final MusicLibrary library;
   final Playback player;
-  final ValueListenable<DesktopSearchRequest?>? desktopSearch;
+  final ValueNotifier<DesktopSearchRequest?>? desktopSearch;
+  final TextEditingController? desktopInput;
 
   @override
   State<SearchPage> createState() => _SearchPageState();
 }
 
 class _SearchPageState extends State<SearchPage> {
-  final _input = TextEditingController();
+  late final _input = widget.desktopInput ?? TextEditingController();
   final _focus = FocusNode();
   final _resultsScroll = ScrollController(keepScrollOffset: false);
+  late String _inputText;
 
   /// 已经提交的关键字。与输入框内容分开，避免边打字边请求。
   String _keyword = '';
@@ -80,6 +82,7 @@ class _SearchPageState extends State<SearchPage> {
   @override
   void initState() {
     super.initState();
+    _inputText = _input.text;
     _input.addListener(_onInputChanged);
     _resultsScroll.addListener(_prefetch);
     widget.desktopSearch?.addListener(_readDesktopSearch);
@@ -92,7 +95,13 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   void _readDesktopSearch() {
-    if (widget.desktopSearch?.value case final request?) _search(request.keyword);
+    if (widget.desktopSearch?.value case final request?) {
+      // 窗口切换布局后，只有输入框仍是原关键词时才恢复搜索。
+      if (widget.desktopInput != null && _input.text.trim() != request.keyword) return;
+      widget.library.rememberSearch(request.keyword);
+      FocusManager.instance.primaryFocus?.unfocus();
+      unawaited(_search(request.keyword));
+    }
   }
 
   @override
@@ -100,21 +109,30 @@ class _SearchPageState extends State<SearchPage> {
     _suggestDebounce?.cancel();
     widget.desktopSearch?.removeListener(_readDesktopSearch);
     _resultsScroll.dispose();
-    _input.dispose();
+    _input.removeListener(_onInputChanged);
+    if (widget.desktopInput == null) _input.dispose();
     _focus.dispose();
     super.dispose();
   }
 
   /// 输入停顿 250ms 才发联想请求：酷狗这个接口对高频调用很敏感。
   void _onInputChanged() {
-    final text = _input.text.trim();
+    if (_inputText == _input.text) return;
+    _inputText = _input.text;
+    final text = _inputText.trim();
     _suggestDebounce?.cancel();
-    if (text.isEmpty) {
-      setState(() => _suggestions = const []);
-      return;
-    }
+    final attempt = ++_suggestAttempt;
+    if (text.isEmpty) widget.desktopSearch?.value = null;
+    setState(() {
+      _suggestions = const [];
+      if (text.isEmpty) {
+        // 同时使正在加载的首屏和分页失效，防止清空后旧结果重新出现。
+        ++_searchAttempt;
+        _resetResults('');
+      }
+    });
+    if (text.isEmpty || widget.desktopSearch != null) return;
     _suggestDebounce = Timer(const Duration(milliseconds: 250), () async {
-      final attempt = ++_suggestAttempt;
       try {
         final tips = await widget.library.suggest(text);
         if (!mounted || attempt != _suggestAttempt) return;
@@ -125,28 +143,48 @@ class _SearchPageState extends State<SearchPage> {
     });
   }
 
-  Future<void> _search(String keyword) async {
+  void _submit(String keyword) {
     final trimmed = keyword.trim();
     if (trimmed.isEmpty) return;
+    if (_input.text != trimmed) {
+      _input.value = TextEditingValue(
+        text: trimmed,
+        selection: TextSelection.collapsed(offset: trimmed.length),
+      );
+    }
+    if (widget.desktopSearch case final desktop?) {
+      desktop.value = (keyword: trimmed, revision: (desktop.value?.revision ?? 0) + 1);
+      return;
+    }
+    widget.library.rememberSearch(trimmed);
+    unawaited(_search(trimmed));
+  }
+
+  void _resetResults(String keyword) {
+    _keyword = keyword;
+    _searching = keyword.isNotEmpty;
+    _loadingMore = false;
+    _resultGroups.clear();
+    _seenHits.clear();
+    _page = 1;
+    _hasMore = false;
+    _overviewFallback = false;
+    _error = _moreError = null;
+  }
+
+  Future<void> _search(String keyword) async {
     final attempt = ++_searchAttempt;
     final type = _type;
     ++_suggestAttempt;
     _suggestDebounce?.cancel();
     _focus.unfocus();
     setState(() {
-      _keyword = trimmed;
-      _searching = true;
-      _loadingMore = false;
-      _resultGroups.clear();
-      _seenHits.clear();
-      _page = 1;
-      _hasMore = false;
-      _error = _moreError = null;
+      _resetResults(keyword);
       _suggestions = const [];
     });
     if (_resultsScroll.hasClients) _resultsScroll.jumpTo(0);
     try {
-      final result = await _loadResults(trimmed, type, 1, null);
+      final result = await _loadResults(keyword, type, 1, null);
       if (!mounted || attempt != _searchAttempt) return;
       setState(() {
         _appendResults(result.hits);
@@ -155,7 +193,7 @@ class _SearchPageState extends State<SearchPage> {
         _searching = false;
         _error = result.warning;
         if (_resultGroups.isEmpty && !_hasMore && _error == null) {
-          _error = '没有找到与「$trimmed」相关的${type?.label ?? '结果'}。';
+          _error = '没有找到与「$keyword」相关的${type?.label ?? '结果'}。';
         }
       });
       _prefetchAfterLayout();
@@ -301,6 +339,7 @@ class _SearchPageState extends State<SearchPage> {
       await playSongFromList(
         context,
         trackId: song.id,
+        title: song.title,
         player: widget.player,
         library: widget.library,
         play: () => widget.library.playSong(song, widget.player, resumeCurrent: true),
@@ -336,7 +375,7 @@ class _SearchPageState extends State<SearchPage> {
             controller: _input,
             focusNode: _focus,
             textInputAction: TextInputAction.search,
-            onSubmitted: _search,
+            onSubmitted: _submit,
             decoration: InputDecoration(
               hintText: _type == null ? '搜索歌曲、歌手、专辑' : '搜索${_type!.label}',
               prefixIcon: const Icon(Icons.search_rounded),
@@ -345,7 +384,7 @@ class _SearchPageState extends State<SearchPage> {
                   : IconButton(
                       tooltip: '清空',
                       icon: const Icon(Icons.close_rounded),
-                      onPressed: () => _input.clear(),
+                      onPressed: _input.clear,
                     ),
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(14),
@@ -391,10 +430,7 @@ class _SearchPageState extends State<SearchPage> {
                   for (final tip in _suggestions)
                     ActionChip(
                       label: Text(tip),
-                      onPressed: () {
-                        _input.text = tip;
-                        _search(tip);
-                      },
+                      onPressed: () => _submit(tip),
                     ),
                 ],
               ),
@@ -417,7 +453,7 @@ class _SearchPageState extends State<SearchPage> {
             ),
           )
         else if (_resultGroups.isEmpty && !_hasMore)
-          Expanded(child: _EmptySearchHint(onPick: _search))
+          Expanded(child: _EmptySearchHint(history: widget.library.searchHistory, onPick: _submit))
         else
           Expanded(child: StreamBuilder<TrackPlayback>(
             stream: widget.player.trackPlaybackStream,
@@ -568,8 +604,9 @@ class _SearchPageState extends State<SearchPage> {
 }
 
 class _EmptySearchHint extends StatelessWidget {
-  const _EmptySearchHint({required this.onPick});
+  const _EmptySearchHint({required this.history, required this.onPick});
 
+  final List<String> history;
   final ValueChanged<String> onPick;
 
   static const _hot = ['周杰伦', '晴天', '夜的第七章', '陈奕迅', '五月天'];
@@ -592,7 +629,7 @@ class _EmptySearchHint extends StatelessWidget {
             Text('搜索酷狗曲库', style: theme.textTheme.titleLarge),
             const SizedBox(height: 6),
             Text(
-              '试试这些',
+              history.isEmpty ? '试试这些' : '搜索历史',
               style: theme.textTheme.bodyMedium?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
               ),
@@ -603,7 +640,7 @@ class _EmptySearchHint extends StatelessWidget {
               runSpacing: 4,
               alignment: WrapAlignment.center,
               children: [
-                for (final word in _hot)
+                for (final word in history.isEmpty ? _hot : history)
                   OutlinedButton(
                     onPressed: () => onPick(word),
                     child: Text(word),

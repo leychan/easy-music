@@ -13,6 +13,7 @@ import 'app_background.dart';
 import 'catalog_pages.dart';
 import 'cover.dart';
 import 'favorite_button.dart';
+import 'glass_surface.dart';
 import 'music_toast.dart';
 import 'now_playing.dart';
 import 'player_controls.dart' show runPlayerAction;
@@ -256,6 +257,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
       await playSongFromList(
         context,
         trackId: song.id,
+        title: song.title,
         player: widget.player,
         library: widget.library,
         play: () => widget.library.playSong(song, widget.player, resumeCurrent: true),
@@ -330,27 +332,32 @@ class _DiscoverPageState extends State<DiscoverPage> {
       if (songs.isEmpty)
         _sectionNotice(loading: loading, error: error, emptyText: emptyText, onRetry: onRetry)
       else
-        _DiscoverCarousel(
-          count: songs.length + (footer == null ? 0 : 1),
-          desktop: widget.desktop,
-          itemBuilder: (context, index, size) {
-            if (index == songs.length && footer != null) {
-              // 给尾项与封面相同的高度，让加载图标和重试按钮对齐封面中心。
-              return SizedBox.square(dimension: size, child: footer);
-            }
-            final song = songs[index];
-            return _DiscoverCard(
-              cover: song.coverUrl(240),
-              title: song.title,
-              size: size,
-              overlay: _showFeedHearts(context)
-                  ? FavoriteButton(song: song, library: widget.library, compact: true)
-                  : null,
-              onTap: () => _playSong(song),
-            );
-          },
-          storageKey: PageStorageKey(title),
-          onScroll: privateFm ? _onFmScroll : null,
+        StreamBuilder<TrackPlayback>(
+          stream: widget.player.trackPlaybackStream,
+          initialData: widget.player.trackPlayback,
+          builder: (context, snapshot) => _DiscoverCarousel(
+            count: songs.length + (footer == null ? 0 : 1),
+            desktop: widget.desktop,
+            itemBuilder: (context, index, size) {
+              if (index == songs.length && footer != null) {
+                // 给尾项与封面相同的高度，让加载图标和重试按钮对齐封面中心。
+                return SizedBox.square(dimension: size, child: footer);
+              }
+              final song = songs[index];
+              return _DiscoverCard(
+                cover: song.coverUrl(240),
+                title: song.title,
+                size: size,
+                selected: song.id == snapshot.requireData.trackId,
+                overlay: _showFeedHearts(context)
+                    ? FavoriteButton(song: song, library: widget.library, compact: true)
+                    : null,
+                onTap: () => _playSong(song),
+              );
+            },
+            storageKey: PageStorageKey(title),
+            onScroll: privateFm ? _onFmScroll : null,
+          ),
         ),
     ],
   );
@@ -674,7 +681,7 @@ class _DiscoverDepth extends InheritedWidget {
 class _DiscoverCard extends StatelessWidget {
   const _DiscoverCard({
     required this.cover, required this.title, required this.onTap,
-    required this.size, this.subtitle, this.overlay,
+    required this.size, this.subtitle, this.overlay, this.selected = false,
   });
 
   final String cover;
@@ -683,6 +690,7 @@ class _DiscoverCard extends StatelessWidget {
   final Widget? overlay;
   final VoidCallback onTap;
   final double size;
+  final bool selected;
 
   @override
   Widget build(BuildContext context) {
@@ -690,7 +698,12 @@ class _DiscoverCard extends StatelessWidget {
     final caption = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.bodyMedium),
+        Text(
+          title, maxLines: 1, overflow: TextOverflow.ellipsis,
+          style: selected
+              ? theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onPrimaryContainer)
+              : theme.textTheme.bodyMedium,
+        ),
         if (subtitle case final subtitle?)
           Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis,
             style: theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
@@ -733,7 +746,21 @@ class _DiscoverCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 6),
-            _DiscoverFade(range: 1, child: caption),
+            _DiscoverFade(
+              range: 1,
+              child: selected
+                  ? GlassHighlight(
+                      radius: BorderRadius.circular(8),
+                      child: SizedBox(
+                        width: size,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                          child: caption,
+                        ),
+                      ),
+                    )
+                  : caption,
+            ),
           ],
         ),
       ),
@@ -848,8 +875,9 @@ class _SongListPageState extends State<SongListPage> {
   List<Song> _songs = const [];
   bool _loading = true;
   String? _error;
-  bool _startingPlayback = false;
+  bool _playingAll = false;
   String? _pendingSongId;
+  bool get _playbackBusy => _playingAll || _pendingSongId != null;
   int _loadAttempt = 0;
   bool _loadingMore = false;
   bool _hasMore = true;
@@ -990,18 +1018,23 @@ class _SongListPageState extends State<SongListPage> {
   }
 
   Future<void> _play(Song song) async {
-    if (_startingPlayback) return;
-    final playback = widget.player.trackPlayback;
-    if (playback.trackId == song.id && playback.playing) {
-      await _openNowPlaying();
-      return;
-    }
+    if (_playbackBusy) return;
     // 队列里已经暂停的歌曲从原进度继续，首次点播才重新取地址。
     final resume = widget.player.canResumeTrack(song.id);
-    await _startPlayback(
-      resume ? _resumeCurrent : () => widget.library.playSong(song, widget.player),
-      songId: song.id,
-    );
+    setState(() => _pendingSongId = song.id);
+    try {
+      await playSongFromList(
+        context,
+        trackId: song.id,
+        title: song.title,
+        player: widget.player,
+        library: widget.library,
+        onOpenPlayer: widget.onOpenPlayer,
+        play: resume ? _resumeCurrent : () => widget.library.playSong(song, widget.player),
+      );
+    } finally {
+      if (mounted) setState(() => _pendingSongId = null);
+    }
   }
 
   Future<PlaybackOutcome> _resumeCurrent() async {
@@ -1010,31 +1043,16 @@ class _SongListPageState extends State<SongListPage> {
     return message == null ? const PlaybackOutcome.started() : PlaybackOutcome.failed(message);
   }
 
-  Future<void> _playAll() => _startPlayback(
-    () => widget.library.playAll(_songs, widget.player, privateFm: widget.privateFm),
-  );
-
-  Future<void> _startPlayback(
-    Future<PlaybackOutcome> Function() start, {
-    String? songId,
-  }) async {
-    if (_startingPlayback) return;
-    setState(() {
-      _startingPlayback = true;
-      _pendingSongId = songId;
-    });
+  Future<void> _playAll() async {
+    if (_playbackBusy) return;
+    setState(() => _playingAll = true);
     PlaybackOutcome outcome;
     try {
-      outcome = await start();
+      outcome = await widget.library.playAll(_songs, widget.player, privateFm: widget.privateFm);
     } on Exception {
       outcome = const PlaybackOutcome.failed('无法完成播放操作，请重试。');
     } finally {
-      if (mounted) {
-        setState(() {
-          _startingPlayback = false;
-          _pendingSongId = null;
-        });
-      }
+      if (mounted) setState(() => _playingAll = false);
     }
     if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
     final notice = outcome.notice;
@@ -1086,7 +1104,7 @@ class _SongListPageState extends State<SongListPage> {
           IconButton(
             tooltip: '播放全部',
             icon: const Icon(Icons.play_circle_outline_rounded),
-            onPressed: _startingPlayback ? null : _playAll,
+             onPressed: _playbackBusy ? null : _playAll,
           ),
         const SizedBox(width: 4),
       ],
@@ -1118,7 +1136,7 @@ class _SongListPageState extends State<SongListPage> {
             (hasHeader ? 1 : 0) + (hasFooter ? 1 : 0),
         itemBuilder: (context, index) {
           if (hasHeader && index == 0) {
-            if (headerBuilder != null) return headerBuilder(context, playAll, _startingPlayback);
+            if (headerBuilder != null) return headerBuilder(context, playAll, _playbackBusy);
             return Padding(
               padding: const EdgeInsets.all(12),
               child: Column(

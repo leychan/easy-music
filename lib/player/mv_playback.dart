@@ -31,7 +31,7 @@ abstract class MvPlayback {
   Future<void> play();
   Future<void> togglePlayback();
   Future<void> seek(Duration position);
-  Widget buildVideo();
+  Widget buildVideo({BoxFit fit = BoxFit.contain});
 
   Future<void> dispose() async => _timeline.dispose();
 }
@@ -96,14 +96,26 @@ class _ExoPlayerPlayback extends MvPlayback with WidgetsBindingObserver {
   Future<void> seek(Duration position) => _controller.seekTo(position);
 
   @override
-  Widget buildVideo() => ValueListenableBuilder<video.VideoPlayerValue>(
+  Widget buildVideo({BoxFit fit = BoxFit.contain}) => ValueListenableBuilder<video.VideoPlayerValue>(
     valueListenable: _controller,
     child: video.VideoPlayer(_controller),
-    builder: (context, value, child) => Center(
-      child: value.isInitialized
-          ? AspectRatio(aspectRatio: value.aspectRatio, child: child)
-          : const CircularProgressIndicator(semanticsLabel: '正在加载 MV'),
-    ),
+    builder: (context, value, child) {
+      if (!value.isInitialized) {
+        return const Center(child: CircularProgressIndicator(semanticsLabel: '正在加载 MV'));
+      }
+      final height = value.size.height > 0 ? value.size.height : 1.0;
+      return SizedBox.expand(
+        child: FittedBox(
+          fit: fit,
+          clipBehavior: Clip.hardEdge,
+          child: SizedBox(
+            width: height * value.aspectRatio,
+            height: height,
+            child: child,
+          ),
+        ),
+      );
+    },
   );
 
   @override
@@ -170,9 +182,10 @@ class _MediaKitPlayback extends MvPlayback {
   Future<void> seek(Duration position) => _player.seek(position);
 
   @override
-  Widget buildVideo() => media_video.Video(
+  Widget buildVideo({BoxFit fit = BoxFit.contain}) => media_video.Video(
     controller: _controller,
     controls: media_video.NoVideoControls,
+    fit: fit,
   );
 
   @override

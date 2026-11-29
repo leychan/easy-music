@@ -93,6 +93,7 @@ class _PersonalMusicPageState extends State<PersonalMusicPage> {
       await playSongFromList(
         context,
         trackId: trackId,
+        title: item is CloudTrack ? item.song.title : (item as Song).title,
         player: widget.player,
         library: widget.library,
         play: () async => switch (item) {

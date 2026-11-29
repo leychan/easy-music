@@ -39,6 +39,7 @@ class _MvPlayerPageState extends State<MvPlayerPage> {
 
   MvPlayback? _videoPlayer;
   bool _canTogglePlayback = false;
+  bool _showControls = false;
   Orientation? _orientationOverride;
   String? _error;
   int _attempt = 0;
@@ -159,48 +160,15 @@ class _MvPlayerPageState extends State<MvPlayerPage> {
             },
             child: Focus(
               autofocus: true,
-              child: SafeArea(
-                child: LayoutBuilder(builder: (context, constraints) {
-                  final textTheme = Theme.of(context).textTheme;
-                  final portrait = constraints.maxHeight > constraints.maxWidth;
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      if (!landscape) Padding(
-                        padding: const EdgeInsets.fromLTRB(24, 24, 24, 8),
-                        child: Column(
-                          children: [
-                            Text(
-                              widget.hit.title,
-                              textAlign: TextAlign.center,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w600),
-                            ),
-                            if (widget.hit.subtitle.isNotEmpty) ...[
-                              const SizedBox(height: 5),
-                              Text(
-                                widget.hit.subtitle,
-                                textAlign: TextAlign.center,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: textTheme.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                      Expanded(
-                        child: Align(
-                          alignment: portrait ? const Alignment(0, -0.55) : Alignment.center,
-                          child: _buildVideo(canRotate: canRotate, landscape: landscape),
-                        ),
-                      ),
-                      _MvProgress(key: ObjectKey(_videoPlayer), player: _videoPlayer),
-                    ],
-                  );
-                }),
-              ),
+              child: landscape
+                  ? _buildVideo(canRotate: true, landscape: true)
+                  : Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        _playbackGestures(),
+                        _buildStandardLayout(canRotate: canRotate),
+                      ],
+                    ),
             ),
           ),
         ),
@@ -214,6 +182,65 @@ class _MvPlayerPageState extends State<MvPlayerPage> {
       child: page,
     );
   }
+
+  Widget _playbackGestures({Widget? child}) => GestureDetector(
+    behavior: HitTestBehavior.opaque,
+    onTap: () => setState(() => _showControls = !_showControls),
+    onDoubleTap: _togglePlayback,
+    child: child,
+  );
+
+  Widget _buildStandardLayout({required bool canRotate}) => SafeArea(
+    child: LayoutBuilder(builder: (context, constraints) {
+      final theme = Theme.of(context);
+      final textTheme = theme.textTheme;
+      final portrait = constraints.maxHeight > constraints.maxWidth;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _playbackGestures(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(24, 24, 24, 8),
+              child: Column(
+                children: [
+                  Text(
+                    widget.hit.title,
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                  if (widget.hit.subtitle.isNotEmpty) ...[
+                    const SizedBox(height: 5),
+                    Text(
+                      widget.hit.subtitle,
+                      textAlign: TextAlign.center,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          Expanded(
+            child: Align(
+              alignment: portrait ? const Alignment(0, -0.55) : Alignment.center,
+              child: _buildVideo(canRotate: canRotate, landscape: false),
+            ),
+          ),
+          Visibility(
+            visible: _showControls,
+            maintainState: true,
+            maintainAnimation: true,
+            maintainSize: true,
+            child: _MvProgress(key: ObjectKey(_videoPlayer), player: _videoPlayer),
+          ),
+        ],
+      );
+    }),
+  );
 
   Widget _buildVideo({required bool canRotate, required bool landscape}) {
     final Widget content;
@@ -233,43 +260,67 @@ class _MvPlayerPageState extends State<MvPlayerPage> {
     } else if (videoPlayer == null) {
       content = const Center(child: CircularProgressIndicator(semanticsLabel: '正在加载 MV'));
     } else {
-      content = Semantics(
-        button: true,
-        label: '播放或暂停 MV',
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: _togglePlayback,
-          child: videoPlayer.buildVideo(),
-        ),
-      );
+      content = videoPlayer.buildVideo(fit: landscape ? BoxFit.fitHeight : BoxFit.contain);
     }
-    return AspectRatio(
-      aspectRatio: 16 / 9,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
+    final video = Stack(
+      fit: StackFit.expand,
+      children: [
+        // 进度条、转屏和重试按钮与手势层独立，点击它们时不用等待双击判定。
+        if (_error != null) ...[
+          _playbackGestures(),
           content,
-          if (canRotate)
-            Positioned(
-              right: 8,
-              top: 8,
-              child: IconButton.filled(
-                tooltip: landscape ? '切回竖屏' : '横屏播放',
-                style: IconButton.styleFrom(backgroundColor: Colors.black54, foregroundColor: Colors.white),
-                icon: Icon(landscape ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded),
-                onPressed: () => _setOrientation(landscape ? Orientation.portrait : Orientation.landscape),
+        ] else
+          Semantics(
+            label: 'MV 画面',
+            hint: '单击显示或隐藏控件，双击播放或暂停',
+            child: _playbackGestures(child: content),
+          ),
+        // 横屏时只有控件避开系统栏，画面可以延伸到边缘。
+        if (landscape && _showControls)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: DecoratedBox(
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Colors.transparent, Colors.black87],
+                ),
+              ),
+              child: SafeArea(
+                top: false,
+                child: _MvProgress(key: ObjectKey(videoPlayer), player: videoPlayer, bottomPadding: 4),
               ),
             ),
-        ],
-      ),
+          ),
+        if (canRotate && _showControls)
+          Positioned.fill(
+            child: SafeArea(
+              minimum: const EdgeInsets.only(right: 8, top: 8),
+              child: Align(
+                alignment: Alignment.topRight,
+                child: IconButton.filled(
+                  tooltip: landscape ? '切回竖屏' : '横屏播放',
+                  style: IconButton.styleFrom(backgroundColor: Colors.black54, foregroundColor: Colors.white),
+                  icon: Icon(landscape ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded),
+                  onPressed: () => _setOrientation(landscape ? Orientation.portrait : Orientation.landscape),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
+    return landscape ? video : AspectRatio(aspectRatio: 16 / 9, child: video);
   }
 }
 
 class _MvProgress extends StatefulWidget {
-  const _MvProgress({super.key, required this.player});
+  const _MvProgress({super.key, required this.player, this.bottomPadding = 26});
 
   final MvPlayback? player;
+  final double bottomPadding;
 
   @override
   State<_MvProgress> createState() => _MvProgressState();
@@ -304,7 +355,7 @@ class _MvProgressState extends State<_MvProgress> {
         final maximum = duration.inMilliseconds.toDouble();
         final value = (_dragPosition ?? timeline.position.inMilliseconds.toDouble()).clamp(0.0, maximum).toDouble();
         return Padding(
-          padding: const EdgeInsets.fromLTRB(24, 0, 24, 26),
+          padding: EdgeInsets.fromLTRB(24, 0, 24, widget.bottomPadding),
           child: Row(
             children: [
               Text(formatPlaybackTime(Duration(milliseconds: value.round())), style: labelStyle),

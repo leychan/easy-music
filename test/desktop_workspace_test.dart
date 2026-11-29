@@ -253,14 +253,16 @@ void main() {
       MaterialApp(
         theme: ThemeData(platform: platform),
         darkTheme: ThemeData(platform: platform, brightness: Brightness.dark),
-        home: PlayerPage(player: player, account: account, appearance: appearance),
+        home: PlayerPage(
+          player: player, account: account, appearance: appearance, sessionStore: preferences,
+        ),
       ),
     );
     await tester.pumpAndSettle();
     return player;
   }
 
-  testWidgets('滚动队列时，当前歌曲的背景色留在列表内', (tester) async {
+  testWidgets('滚动队列时，当前歌曲的玻璃背景留在列表内', (tester) async {
     final player = await mount(
       tester, TargetPlatform.android, const Size(390, 760), emptyQueue: true,
     );
@@ -278,7 +280,6 @@ void main() {
 
     final list = find.byType(ReorderableListView);
     final bounds = tester.getRect(list);
-    final theme = Theme.of(tester.element(list));
     Future<List<Color>?> sampleColors() => tester.runAsync(() async {
       final layer = tester.binding.renderViews.single.debugLayer! as OffsetLayer;
       // 在列表上边界两侧取样，避开文字、封面和按钮。
@@ -306,7 +307,11 @@ void main() {
 
     final after = (await sampleColors())!;
     expect(after.first, before.first);
-    expect(after.last, theme.colorScheme.secondaryContainer);
+
+    player.playbackState.add(PlaybackState());
+    await tester.pumpAndSettle();
+    final unselected = (await sampleColors())!;
+    expect(after.last, isNot(unselected.last));
   });
 
   testWidgets('Linux 仅搜索页展示搜索栏，底部队列可打开并收起', (tester) async {
@@ -395,6 +400,51 @@ void main() {
     expect(desktopSearch, findsOneWidget);
     expect(find.byType(DesktopPlayerBar), findsOneWidget);
   });
+
+  for (final platform in [TargetPlatform.android, TargetPlatform.linux]) {
+    testWidgets('${platform.name} 清空搜索后忽略迟到结果并保留历史', (tester) async {
+      final store = SessionStore(':memory:');
+      addTearDown(store.close);
+      final desktop = platform == TargetPlatform.linux;
+      final size = desktop ? const Size(1280, 760) : const Size(390, 760);
+      final response = Completer<Map<String, Object?>?>();
+      const keyword = '旧时光';
+      final tab = desktop ? find.byTooltip('搜索') : find.widgetWithText(NavigationDestination, '搜索');
+
+      await mount(tester, platform, size, emptyQueue: true, preferences: store,
+        respond: (request) => request.url.path == '/v2/search/song' ? response.future : null,
+      );
+      await tester.tap(tab);
+      await tester.pumpAndSettle();
+      expect(find.text('试试这些'), findsOneWidget);
+      await tester.enterText(desktopSearch, keyword);
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pump();
+      await tester.tap(find.byTooltip('清空'));
+      response.complete(null);
+      await tester.pumpAndSettle();
+
+      expect(find.text('搜索命中的歌曲'), findsNothing);
+      expect(find.text('搜索历史'), findsOneWidget);
+      expect(find.text('试试这些'), findsNothing);
+      final recent = find.widgetWithText(OutlinedButton, keyword);
+      await tester.tap(recent);
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(desktopSearch).controller?.text, keyword);
+      expect(find.text('搜索命中的歌曲'), findsOneWidget);
+      await tester.enterText(desktopSearch, '');
+      await tester.pumpAndSettle();
+      expect(find.text('搜索命中的歌曲'), findsNothing);
+      expect(recent, findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await mount(tester, platform, size, emptyQueue: true, preferences: store);
+      await tester.tap(tab);
+      await tester.pumpAndSettle();
+      expect(recent, findsOneWidget);
+      expect(find.text('试试这些'), findsNothing);
+    });
+  }
 
   testWidgets('桌面播放详情的渐隐封面与歌词并排，封面不会旋转', (tester) async {
     final player = await mount(tester, TargetPlatform.linux, const Size(1280, 760));

@@ -24,6 +24,7 @@ import 'desktop_workspace.dart';
 import 'diffuse_menu.dart';
 import 'discover_page.dart';
 import 'external_actions.dart';
+import 'glass_surface.dart';
 import 'glass_tabs.dart';
 import 'mini_player_bar.dart';
 import 'music_toast.dart';
@@ -55,6 +56,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   final _discoverScroll = PageStorageBucket();
   final _section = ValueNotifier(AppSection.discover);
   final _desktopSearch = ValueNotifier<DesktopSearchRequest?>(null);
+  final _desktopSearchInput = TextEditingController();
   bool _searchOpened = false;
   bool _pickingFile = false;
   bool _selectingQueueTrack = false;
@@ -185,6 +187,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     if (widget.account == null) _account.dispose();
     _section.dispose();
     _desktopSearch.dispose();
+    _desktopSearchInput.dispose();
     unawaited(_desktopPosition?.cancel());
     if (_desktopLyrics) player.tracks.removeListener(_updateDesktopLyrics);
     super.dispose();
@@ -395,6 +398,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
               AppSection.discover, desktop: true, active: section == AppSection.discover,
             ),
             search: _searchOpened ? _buildSection(AppSection.search, desktop: true) : null,
+            searchInput: _desktopSearchInput,
             queue: _queuePanel,
             sidebarActions: [_addMusicMenu(), if (Platform.isLinux) _desktopMenu()],
             onSelect: _selectSection,
@@ -481,6 +485,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       await runPlayerAction(context, () => playSongFromList(
         context,
         trackId: track.id,
+        title: track.title,
         player: player,
         library: _library,
         onOpenPlayer: onOpenPlayer,
@@ -541,6 +546,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       library: _library,
       player: player,
       desktopSearch: desktop ? _desktopSearch : null,
+      desktopInput: desktop ? _desktopSearchInput : null,
     ),
     AppSection.mine => MyPage(
       account: _account,
@@ -883,16 +889,15 @@ class _QueuePanel extends StatelessWidget {
                     ),
                     itemBuilder: (_, index) {
                       final track = tracks[index];
-                      // ListTile 的底色画在 Material 上，让它随歌曲行一起被列表裁剪。
-                      return Material(
-                        key: ValueKey(track.id),
+                      final selected = index == current;
+                      final radius = BorderRadius.circular(12);
+                      final tile = Material(
                         type: MaterialType.transparency,
                         child: ListTile(
-                          selected: index == current,
-                          selectedTileColor: theme.colorScheme.secondaryContainer,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
+                          selected: selected,
+                          selectedColor: theme.colorScheme.onPrimaryContainer,
+                          selectedTileColor: Colors.transparent,
+                          shape: RoundedRectangleBorder(borderRadius: radius),
                           contentPadding: const EdgeInsets.symmetric(
                             horizontal: 8,
                             vertical: 2,
@@ -940,6 +945,12 @@ class _QueuePanel extends StatelessWidget {
                             ],
                           ),
                         ),
+                      );
+                      return GlassHighlight(
+                        key: ValueKey(track.id),
+                        radius: radius,
+                        enabled: selected,
+                        child: tile,
                       );
                     },
                   ),

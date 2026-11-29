@@ -73,3 +73,54 @@ class GlassSurface extends StatelessWidget {
     );
   }
 }
+
+/// 标签和当前曲目共用折光渐变、玻璃亮边与阴影。
+class GlassHighlight extends StatelessWidget {
+  const GlassHighlight({
+    super.key,
+    required this.radius,
+    this.enabled = true,
+    this.child,
+  });
+
+  final BorderRadius radius;
+  final bool enabled;
+  final Widget? child;
+
+  @override
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: enabled
+        ? _decoration(Theme.of(context).colorScheme)
+        : const BoxDecoration(),
+    child: child,
+  );
+
+  BoxDecoration _decoration(ColorScheme colors) {
+    final light = colors.brightness == Brightness.light;
+    final tint = Color.lerp(colors.primaryContainer, colors.primary, 0.23)!;
+    return BoxDecoration(
+      borderRadius: radius,
+      gradient: LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        stops: const [0, 0.43, 0.78, 1],
+        colors: [
+          Color.lerp(tint, Colors.white, light ? 0.76 : 0.30)!,
+          tint.withValues(alpha: 0.65),
+          colors.primaryContainer.withValues(alpha: 0.84),
+          tint,
+        ],
+      ),
+      border: Border.all(
+        color: Colors.white.withValues(alpha: light ? 0.70 : 0.30),
+      ),
+      boxShadow: [
+        BoxShadow(
+          color: colors.primary.withValues(alpha: light ? 0.24 : 0.20),
+          blurRadius: 7,
+          offset: const Offset(0, 2),
+        ),
+      ],
+    );
+  }
+}
