@@ -630,6 +630,7 @@ class _QueueAwareScaffoldState extends State<_QueueAwareScaffold> {
   static const _queueWidth = 312.0;
   static const _queueInset = 8.0;
 
+  final _bottomBackdropKey = BackdropKey();
   bool _showQueue = false;
   int _queueLocateRequest = 0;
 
@@ -728,37 +729,40 @@ class _QueueAwareScaffoldState extends State<_QueueAwareScaffold> {
             ],
           ),
         ),
-        bottomNavigationBar: SafeArea(
-          top: false,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              MiniPlayerBar(
-                player: widget.player,
-                library: widget.library,
-                onOpen: widget.onOpenPlayer,
-                onToggleQueue: tablet ? () => setState(() => _showQueue = !_showQueue) : null,
-                queueVisible: _showQueue,
-              ),
-              if (!tablet)
-                GlassNavigationBar(
-                  selectedIndex: phoneQueue ? _destinations.length : widget.section.index,
-                  onDestinationSelected: (index) {
-                    if (index == _destinations.length) {
-                      setState(() {
-                        _showQueue = true;
-                        _queueLocateRequest++;
-                      });
-                    } else {
-                      select(index);
-                    }
-                  },
-                  destinations: const [
-                    ..._destinations,
-                    NavigationDestination(icon: Icon(Icons.queue_music_rounded), label: '队列'),
-                  ],
+        bottomNavigationBar: BackdropGroup(
+          backdropKey: _bottomBackdropKey,
+          child: SafeArea(
+            top: false,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                MiniPlayerBar(
+                  player: widget.player,
+                  library: widget.library,
+                  onOpen: widget.onOpenPlayer,
+                  onToggleQueue: tablet ? () => setState(() => _showQueue = !_showQueue) : null,
+                  queueVisible: _showQueue,
                 ),
-            ],
+                if (!tablet)
+                  GlassNavigationBar(
+                    selectedIndex: phoneQueue ? _destinations.length : widget.section.index,
+                    onDestinationSelected: (index) {
+                      if (index == _destinations.length) {
+                        setState(() {
+                          _showQueue = true;
+                          _queueLocateRequest++;
+                        });
+                      } else {
+                        select(index);
+                      }
+                    },
+                    destinations: const [
+                      ..._destinations,
+                      NavigationDestination(icon: Icon(Icons.queue_music_rounded), label: '队列'),
+                    ],
+                  ),
+              ],
+            ),
           ),
         ),
       ),

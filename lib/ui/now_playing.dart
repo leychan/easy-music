@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ui' show ImageFilter;
+import 'dart:ui' show FragmentProgram, FragmentShader, ImageFilter;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
@@ -11,7 +11,9 @@ import '../music/song.dart';
 import '../player/lyrics.dart';
 import '../player/playback.dart';
 import '../player/track.dart';
+import 'app_background.dart';
 import 'appearance.dart';
+import 'cover_image.dart';
 import 'artist_page.dart';
 import 'diffuse_menu.dart';
 import 'favorite_button.dart';
@@ -83,9 +85,15 @@ Future<void> playFromList(
   } on Exception {
     outcome = const PlaybackOutcome.failed('无法完成播放操作，请重试。');
   }
-  if (outcome.notice case final notice?
-      when destination?.isCurrent == true || openedExistingPlayer || sourceIsVisible()) {
-    notify(notice);
+  void showNotice(String? notice) {
+    if (notice != null && (destination?.isCurrent == true || openedExistingPlayer || sourceIsVisible())) {
+      notify(notice);
+    }
+  }
+  showNotice(outcome.notice);
+  if (outcome.followUpNotice case final followUp?) {
+    // 首曲开播后立即释放列表的忙碌状态，剩余歌曲的提示单独等待。
+    unawaited(followUp.then(showNotice));
   }
 }
 
@@ -796,6 +804,7 @@ class _StageBackdrop extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final light = Theme.of(context).brightness == Brightness.light;
+    final blur = BackgroundStyleScope.blurEnabled(context);
     return RepaintBoundary(
       child: ClipRect(
         child: Stack(
@@ -820,11 +829,12 @@ class _StageBackdrop extends StatelessWidget {
                 ),
               ),
             ),
-            if (artwork.isNotEmpty)
+            if (blur && artwork.isNotEmpty)
               ImageFiltered(
                 imageFilter: ImageFilter.blur(sigmaX: 48, sigmaY: 48),
-                child: Image.network(
-                  artwork,
+                child: Image(
+                  // 大半径模糊会抹掉细节，背景只需要小尺寸解码。
+                  image: ResizeImage(CoverImage(artwork), width: 80),
                   fit: BoxFit.cover,
                   excludeFromSemantics: true,
                   errorBuilder: (_, _, _) => const SizedBox.shrink(),
@@ -861,6 +871,8 @@ class _Artwork extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 极窄窗口可能把封面挤到零宽，此时无需加载图片或创建遮罩。
+    if (size <= 0) return const SizedBox.shrink(key: ValueKey('now-playing-artwork'));
     final placeholder = DecoratedBox(
       decoration: const BoxDecoration(
         gradient: LinearGradient(
@@ -879,36 +891,18 @@ class _Artwork extends StatelessWidget {
     );
     final image = url.isEmpty
         ? placeholder
-        : Image.network(
-            url,
+        : Image(
+            image: ResizeImage(CoverImage(url),
+              width: (size * MediaQuery.devicePixelRatioOf(context)).ceil(),
+            ),
             fit: BoxFit.cover,
             excludeFromSemantics: true,
             errorBuilder: (_, _, _) => placeholder,
             frameBuilder: (_, child, frame, synchronous) =>
                 frame == null && !synchronous ? placeholder : child,
           );
-    // 横向和纵向各淡出一层，保留清晰的封面中心，让四周融入舞台背景。
-    Widget fadeEdges(Alignment begin, Alignment end, Widget child) => ShaderMask(
-      blendMode: BlendMode.dstIn,
-      shaderCallback: (bounds) => LinearGradient(
-        begin: begin,
-        end: end,
-        colors: const [
-          Colors.transparent,
-          Colors.white,
-          Colors.white,
-          Colors.transparent,
-        ],
-        stops: const [0, 0.13, 0.87, 1],
-      ).createShader(bounds),
-      child: child,
-    );
     final cover = RepaintBoundary(
-      child: fadeEdges(
-        Alignment.topCenter,
-        Alignment.bottomCenter,
-        fadeEdges(Alignment.centerLeft, Alignment.centerRight, image),
-      ),
+      child: _ArtworkEdgeFade(child: image),
     );
     return SizedBox(
       key: const ValueKey('now-playing-artwork'),
@@ -922,4 +916,72 @@ class _Artwork extends StatelessWidget {
             ),
     );
   }
+}
+
+class _ArtworkEdgeFade extends StatefulWidget {
+  const _ArtworkEdgeFade({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_ArtworkEdgeFade> createState() => _ArtworkEdgeFadeState();
+}
+
+class _ArtworkEdgeFadeState extends State<_ArtworkEdgeFade> {
+  static FragmentProgram? _program;
+  FragmentShader? _shader;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_program case final program?) {
+      _shader = program.fragmentShader();
+    } else {
+      unawaited(_loadShader());
+    }
+  }
+
+  Future<void> _loadShader() async {
+    try {
+      final program = _program ??= await FragmentProgram.fromAsset('shaders/artwork_edges.frag');
+      if (mounted) setState(() => _shader = program.fragmentShader());
+    } catch (error) {
+      // 着色器不可用时保留原来的渐隐外观。
+      debugPrint('Cannot load artwork edge shader: $error');
+    }
+  }
+
+  @override
+  void dispose() {
+    _shader?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final shader = _shader;
+    if (shader != null) {
+      return ShaderMask(
+        blendMode: BlendMode.dstIn,
+        shaderCallback: (bounds) => shader
+          ..setFloat(0, bounds.width)
+          ..setFloat(1, bounds.height),
+        child: widget.child,
+      );
+    }
+    return _linearFade(Alignment.topCenter, Alignment.bottomCenter,
+      _linearFade(Alignment.centerLeft, Alignment.centerRight, widget.child),
+    );
+  }
+
+  Widget _linearFade(Alignment begin, Alignment end, Widget child) => ShaderMask(
+    blendMode: BlendMode.dstIn,
+    shaderCallback: (bounds) => LinearGradient(
+      begin: begin,
+      end: end,
+      colors: const [Colors.transparent, Colors.white, Colors.white, Colors.transparent],
+      stops: const [0, 0.13, 0.87, 1],
+    ).createShader(bounds),
+    child: child,
+  );
 }

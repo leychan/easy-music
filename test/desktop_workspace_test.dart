@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' show ImageByteFormat, PointerDeviceKind;
+import 'dart:ui' show FragmentProgram, ImageByteFormat, PointerDeviceKind;
 
 import 'package:audio_service/audio_service.dart';
 import 'package:easy_music/account/account.dart';
@@ -21,6 +21,7 @@ import 'package:easy_music/ui/app_background.dart';
 import 'package:easy_music/ui/app_dialog.dart';
 import 'package:easy_music/ui/appearance.dart';
 import 'package:easy_music/ui/cover.dart';
+import 'package:easy_music/ui/cover_image.dart';
 import 'package:easy_music/ui/desktop_player_bar.dart';
 import 'package:easy_music/ui/desktop_workspace.dart';
 import 'package:easy_music/ui/discover_page.dart';
@@ -36,7 +37,7 @@ import 'package:easy_music/ui/player_page.dart';
 import 'package:easy_music/ui/search_page.dart';
 import 'package:easy_music/ui/song_tile.dart';
 import 'package:easy_music/ui/workspace_page.dart';
-import 'package:flutter/rendering.dart' show OffsetLayer, RenderParagraph;
+import 'package:flutter/rendering.dart' show OffsetLayer, RenderParagraph, RenderRepaintBoundary, ShaderMaskLayer;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -64,7 +65,11 @@ void main() {
   String? networkImageUrl(Image image) {
     final provider = image.image;
     final source = provider is ResizeImage ? provider.imageProvider : provider;
-    return source is NetworkImage ? source.url : null;
+    return switch (source) {
+      final CoverImage image => image.url,
+      final NetworkImage image => image.url,
+      _ => null,
+    };
   }
 
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
@@ -101,7 +106,7 @@ void main() {
       providerFor(find.byType(PlaylistListTile)),
       isA<ResizeImage>().having((image) => image.width, 'width', 156),
     );
-    expect(providerFor(find.byKey(detailCover)), isA<NetworkImage>());
+    expect(providerFor(find.byKey(detailCover)), isA<CoverImage>());
   });
 
   testWidgets('首次启动跟随系统，手动选择可覆盖系统配色', (tester) async {
@@ -166,6 +171,7 @@ void main() {
     }
 
     expect(appearance.value.background, BackgroundStyle.diffuse);
+    expect(appearance.value.blur, isTrue);
     final diffuse = await sampleBackground();
     expect(diffuse.first, isNot(diffuse.last));
 
@@ -177,6 +183,33 @@ void main() {
     await tester.pumpAndSettle();
     expect(await sampleBackground(), [Appearance.nightSurface, Appearance.nightSurface]);
     expect(appearance.value.color, themeColor);
+  });
+
+  testWidgets('关闭背景模糊立即停用玻璃滤镜并保存设置', (tester) async {
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final appearance = Appearance(store);
+    addTearDown(appearance.dispose);
+    await tester.pumpWidget(MaterialApp(
+      builder: (context, child) => ValueListenableBuilder(
+        valueListenable: appearance,
+        builder: (context, options, _) => BackgroundStyleScope(
+          style: options.background, blur: options.blur, child: child!,
+        ),
+      ),
+      home: Scaffold(body: Column(children: [
+        const GlassSurface(radius: BorderRadius.zero, child: SizedBox.square(dimension: 20)),
+        Expanded(child: AppearancePage(appearance: appearance)),
+      ])),
+    ));
+    final filter = find.byType(BackdropFilter);
+    expect(tester.widget<BackdropFilter>(filter).enabled, isTrue);
+    await tester.tap(find.widgetWithText(SwitchListTile, '背景模糊'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<BackdropFilter>(filter).enabled, isFalse);
+    final restored = Appearance(store);
+    addTearDown(restored.dispose);
+    expect(restored.value.blur, isFalse);
   });
 
   void expectPlaybackBarOrder(WidgetTester tester, String title) {
@@ -543,6 +576,7 @@ void main() {
   }
 
   testWidgets('桌面播放详情的渐隐封面与歌词并排，封面不会旋转', (tester) async {
+    await tester.runAsync(() => FragmentProgram.fromAsset('shaders/artwork_edges.frag'));
     final player = await mount(tester, TargetPlatform.linux, const Size(1280, 760));
     await tester.tap(viewAll('每日推荐'));
     await tester.pumpAndSettle();
@@ -553,10 +587,25 @@ void main() {
     final artwork = find.byKey(const ValueKey('now-playing-artwork'));
     expect(tester.getSize(artwork).aspectRatio, 1);
     final masks = find.descendant(of: artwork, matching: find.byType(ShaderMask));
-    expect(masks, findsNWidgets(2));
+    expect(masks, findsOneWidget);
     expect(tester.widgetList<ShaderMask>(masks).map((mask) => mask.blendMode),
       everyElement(BlendMode.dstIn),
     );
+    final boundary = tester.renderObject<RenderRepaintBoundary>(
+      find.descendant(of: artwork, matching: find.byType(RepaintBoundary)).first,
+    );
+    await tester.runAsync(() async {
+      final image = await boundary.toImage();
+      try {
+        final pixels = (await image.toByteData(format: ImageByteFormat.rawRgba))!;
+        int alpha(int x, int y) => pixels.getUint8(4 * (y * image.width + x) + 3);
+        expect(alpha(image.width ~/ 2, image.height ~/ 2), 255);
+        expect(alpha(0, image.height ~/ 2), lessThan(15));
+        expect(alpha(image.width ~/ 2, 0), lessThan(15));
+      } finally {
+        image.dispose();
+      }
+    });
     expect(
       tester.getRect(find.byType(SyncedLyrics)).left,
       greaterThan(tester.getRect(artwork).right),
@@ -605,17 +654,23 @@ void main() {
     await tester.tap(find.byTooltip('歌词'));
     await tester.pumpAndSettle();
     expect(find.text('自动加载的歌词'), findsOneWidget);
-    expect(find.byWidgetPredicate((widget) => widget is Image &&
-         widget.width == null && widget.image is NetworkImage &&
-         (widget.image as NetworkImage).url == cover.replaceAll('{size}', '480')),
-       findsWidgets,
+    final url = cover.replaceAll('{size}', '480');
+    final artwork = find.byKey(const ValueKey('now-playing-artwork'));
+    final foreground = find.descendant(
+      of: artwork,
+      matching: find.byWidgetPredicate((widget) => widget is Image && networkImageUrl(widget) == url),
     );
-    expect(find.descendant(
+    final artworkPixels = (tester.getSize(artwork).width * tester.view.devicePixelRatio).ceil();
+    expect(tester.widget<Image>(foreground).image,
+      isA<ResizeImage>().having((image) => image.width, 'width', artworkPixels),
+    );
+    final background = find.descendant(
       of: find.byType(ImageFiltered),
-      matching: find.byWidgetPredicate((widget) => widget is Image &&
-        widget.image is NetworkImage &&
-        (widget.image as NetworkImage).url == cover.replaceAll('{size}', '480')),
-    ), findsOneWidget);
+      matching: find.byWidgetPredicate((widget) => widget is Image && networkImageUrl(widget) == url),
+    );
+    expect(tester.widget<Image>(background).image,
+      isA<ResizeImage>().having((image) => image.width, 'width', 80),
+    );
     expect(calls.where((uri) => uri.host == 'krcs.kugou.com'), hasLength(1));
     expect(calls.where((uri) => uri.path == '/kmr/v2/albums'), hasLength(1));
   });
@@ -864,6 +919,8 @@ void main() {
     bool stored = false;
     bool rejectAdd = true;
     final writes = <String>[];
+    var playlistReads = 0;
+    var trackReads = 0;
     await mount(
       tester, TargetPlatform.linux, const Size(1280, 760),
       session: const KugouSession(userid: 47, token: 'test-token', nickname: '账号', avatar: ''),
@@ -874,12 +931,14 @@ void main() {
       respond: (request) {
         final path = request.url.path;
         if (path == '/v7/get_all_list') {
+          playlistReads++;
           return {
             'status': 1,
             'data': {'info': [{'listid': 8, 'name': '我喜欢', 'is_def': 1}]},
           };
         }
         if (path == '/v4/get_list_all_file_v3') {
+          trackReads++;
           return {
             'status': 1,
             'data': {'info': [
@@ -909,10 +968,12 @@ void main() {
       of: find.byType(DesktopPlayerBar), matching: find.byTooltip(label),
     );
 
+    final warmed = (playlistReads, trackReads);
     await tester.tap(playerHeart('收藏歌曲'));
     await tester.pumpAndSettle();
     final toast = find.byKey(const ValueKey('music-toast'));
     expect(find.textContaining('收藏写入失败'), findsOneWidget);
+    expect((playlistReads, trackReads), warmed);
     expect(tester.getCenter(toast), const Offset(640, 380));
     expect(playerHeart('收藏歌曲'), findsOneWidget);
     await tester.pump(const Duration(seconds: 5));
@@ -1754,6 +1815,13 @@ void main() {
     final second = find.text(secondLine);
     final third = find.text('第三句');
     final lyrics = find.byType(CustomScrollView);
+    final scrollable = find.descendant(of: lyrics, matching: find.byType(Scrollable));
+    final scrollingState = tester.state<ScrollableState>(scrollable);
+    final edgeMasks = tester.layers.whereType<ShaderMaskLayer>().toList();
+    expect(edgeMasks, isNotEmpty);
+    expect(edgeMasks.map((layer) => layer.maskRect!.height),
+      everyElement(lessThan(tester.getSize(lyrics).height)),
+    );
     final secondStart = tester.getCenter(second).dy;
     final middle = tester.getCenter(lyrics).dy;
     player.setPosition(const Duration(seconds: 3));
@@ -1766,6 +1834,7 @@ void main() {
     expect(tester.getCenter(second).dy, inExclusiveRange(middle, secondStart));
     await tester.pumpAndSettle();
     expect(tester.getCenter(second).dy, closeTo(middle, 1));
+    expect(tester.state<ScrollableState>(scrollable), same(scrollingState));
     expect(tester.widget<Text>(third).style?.color, colors.onSurfaceVariant);
     expect(tester.getSize(second).height, greaterThan(tester.getSize(third).height * 2));
     await tester.tap(third);

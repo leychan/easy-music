@@ -69,7 +69,8 @@ class Playback extends BaseAudioHandler {
         )
       : null;
   final tracks = ValueNotifier<List<Track>>(const []);
-  final history = ValueNotifier<List<PlayedTrack>>(const []);
+  // 最近播放首次被使用时再读取，恢复队列时无需解析历史记录。
+  late final history = ValueNotifier<List<PlayedTrack>>(List.unmodifiable(_store.readHistory()));
   final preferredQuality = ValueNotifier(AudioQuality.standard);
   final sleepDeadline = ValueNotifier<DateTime?>(null);
   final fadeMilliseconds = ValueNotifier(0);
@@ -93,6 +94,7 @@ class Playback extends BaseAudioHandler {
   String? _lastPlayedId;
   Timer? _positionTimer;
   Timer? _progressSaveTimer;
+  bool _savingPeriodicProgress = false;
   bool _playbackUiVisible = true;
   bool _progressSavingEnabled = false;
   Timer? _sleepTimer;
@@ -206,7 +208,6 @@ class Playback extends BaseAudioHandler {
     final settings = _store.readSettings();
     _preferredRepeatMode = settings.repeatMode;
     preferredQuality.value = settings.preferredQuality;
-    history.value = List.unmodifiable(_store.readHistory());
     await _player.setLoopMode(_loopMode(settings.repeatMode));
     await _player.setSpeed(settings.speed);
     _volume = settings.volume;
@@ -248,10 +249,29 @@ class Playback extends BaseAudioHandler {
   void _updateProgressSaveTimer() {
     if (_progressSavingEnabled &&
         (_queueDirty || (_playing && _processingState == audio.ProcessingState.ready))) {
-      _progressSaveTimer ??= Timer.periodic(const Duration(seconds: 5), (_) => saveProgress());
+      _progressSaveTimer ??= Timer.periodic(
+        const Duration(seconds: 5), (_) => unawaited(_savePeriodicProgress()),
+      );
     } else {
       _progressSaveTimer?.cancel();
       _progressSaveTimer = null;
+    }
+  }
+
+  Future<void> _savePeriodicProgress() async {
+    if (_updatingQueue || _savingPeriodicProgress) return;
+    if (_queueDirty) {
+      saveProgress();
+      return;
+    }
+    if (tracks.value.isEmpty) return;
+    _savingPeriodicProgress = true;
+    try {
+      await _store.savePeriodicPosition(index, position);
+    } on Exception catch (error) {
+      debugPrint('Cannot save periodic playback position: ${error.runtimeType}');
+    } finally {
+      _savingPeriodicProgress = false;
     }
   }
 
@@ -565,6 +585,8 @@ class Playback extends BaseAudioHandler {
   Future<bool> replaceTracks(
     FutureOr<List<Track>> items, {
     MediaItem? preview,
+    bool Function()? isCurrent,
+    StreamIterator<List<Track>>? remaining,
     Future<List<Track>> Function()? loadMore,
   }) async {
     final request = ++_queueReplacement;
@@ -573,9 +595,11 @@ class Playback extends BaseAudioHandler {
       final ready = await items;
       return await _commands.synchronized(() async {
         // 取地址期间如果点了清空或另一份列表，丢弃这次较早的请求。
-        if (request != _queueReplacement || ready.isEmpty) return false;
+        if (request != _queueReplacement || ready.isEmpty || isCurrent?.call() == false) return false;
         if (preview != null) _queuePreparation.value = QueuePreparation(_mediaItem(ready.first));
-        await _replaceQueue(ready, loadMore: loadMore);
+        final continuation = remaining == null && loadMore == null
+            ? null : _QueueContinuation(remaining, loadMore, isCurrent);
+        await _replaceQueue(ready, continuation: continuation);
         return true;
       });
     } finally {
@@ -592,7 +616,7 @@ class Playback extends BaseAudioHandler {
 
   Future<void> _replaceQueue(
     List<Track> items, {
-    Future<List<Track>> Function()? loadMore,
+    _QueueContinuation? continuation,
   }) async {
     final previous = tracks.value;
     final ids = <String>{};
@@ -613,12 +637,13 @@ class Playback extends BaseAudioHandler {
         _savedPosition = Duration.zero;
         await _setSources(updated, 0, Duration.zero);
         // FM 从顺序播放开始，给下一批推荐留出接续机会。
-        await _player.setLoopMode(loadMore == null ? _loopMode(_preferredRepeatMode) : audio.LoopMode.off);
+        await _player.setLoopMode(continuation?.loadMore == null ? _loopMode(_preferredRepeatMode) : audio.LoopMode.off);
       } catch (_) {
         if (_player.loopMode != previousLoop) await _player.setLoopMode(previousLoop);
         rethrow;
       }
-      _continuation = loadMore == null ? null : _QueueContinuation(loadMore);
+      _continuation?.cancelRemaining();
+      _continuation = continuation;
       // 播放全部时按新列表的顺序开始，随机模式属于之前的队列。
       if (updated.isNotEmpty) _originalQueueOrder = null;
       message.value = null;
@@ -663,7 +688,7 @@ class Playback extends BaseAudioHandler {
           }
           if (slot < old.length) await _player.moveAudioSource(old.length, slot);
         }
-      });
+      }, appendFrom: slot == old.length ? slot : null);
     } catch (_) {
       _originalQueueOrder = previousOrder;
       rethrow;
@@ -758,12 +783,30 @@ class Playback extends BaseAudioHandler {
     if (identical(track, updated[slot])) return;
     updated[slot] = track;
     _publishQueue(updated);
-    _queueDirty = true;
-    saveProgress();
-    if (history.value.any((entry) => entry.track.id == id)) {
+    if (_queueDirty) {
+      // 上次队列变更未保存时，先把整份队列和位置补写进去。
+      saveProgress();
+    } else {
+      try {
+        _store.updateQueueDetails(track);
+      } on Exception catch (error) {
+        debugPrint('Cannot update queue details: ${error.runtimeType}');
+        _queueDirty = true;
+        saveProgress();
+      }
+    }
+    final recent = history.value;
+    final historySlot = recent.indexWhere((entry) => entry.track.id == id);
+    if (historySlot != -1) {
       try {
         _store.updateHistoryDetails(track);
-        history.value = List.unmodifiable(_store.readHistory());
+        final previous = recent[historySlot];
+        final refreshed = [...recent];
+        refreshed[historySlot] = PlayedTrack(
+          previous.track.copyWith(lyrics: track.lyrics, artUri: track.artUri),
+          previous.playedAt,
+        );
+        history.value = List.unmodifiable(refreshed);
       } on Exception catch (error) {
         debugPrint('Cannot update playback history details: ${error.runtimeType}');
       }
@@ -774,6 +817,7 @@ class Playback extends BaseAudioHandler {
     List<Track> updated,
     Future<void> Function() updatePlayer, {
     Duration? minimumPosition,
+    int? appendFrom,
   }) async {
     final previous = SavedSession(tracks.value, index, position);
     final wasPlaying = playbackState.value.playing;
@@ -793,9 +837,10 @@ class Playback extends BaseAudioHandler {
     } finally {
       _updatingQueue = false;
     }
+    final savedPrefix = !_queueDirty ? appendFrom : null;
     _publishQueue(updated);
     _queueDirty = true;
-    saveProgress(minimumPosition: minimumPosition);
+    saveProgress(minimumPosition: minimumPosition, appendFrom: savedPrefix);
   }
 
   void _publishQueue(List<Track> updated) {
@@ -953,9 +998,10 @@ class Playback extends BaseAudioHandler {
     );
     _fadeInWhenReady();
     final continuation = _continuation;
-    if (continuation != null && !continuation.failed && _playing &&
-        (state == audio.ProcessingState.ready || state == audio.ProcessingState.completed) &&
-        current != null && index == tracks.value.length - 1) {
+    if (continuation != null && !continuation.failed &&
+        (continuation.remaining != null || (_playing &&
+            (state == audio.ProcessingState.ready || state == audio.ProcessingState.completed) &&
+            current != null && index == tracks.value.length - 1))) {
       _requestMoreTracks(continuation);
     }
   }
@@ -968,20 +1014,36 @@ class Playback extends BaseAudioHandler {
   }
 
   Future<void> _loadMoreTracks(_QueueContinuation continuation) async {
+    final remaining = continuation.remaining;
     try {
       // 网络请求不占播放器的锁，等待时仍可暂停、切歌或清空队列。
-      final more = await continuation.loadMore();
+      final more = remaining == null
+          ? await continuation.loadMore!()
+          : (await remaining.moveNext() ? remaining.current : null);
       await _commands.synchronized(() async {
         if (!identical(_continuation, continuation)) return;
+        if (continuation.isCurrent?.call() == false) {
+          continuation.cancelRemaining();
+          continuation.exhausted = true;
+          continuation.advanceFrom = null;
+          return;
+        }
+        if (more == null) {
+          continuation.remaining = null;
+          continuation.exhausted = continuation.loadMore == null;
+          if (continuation.exhausted) continuation.advanceFrom = null;
+          return;
+        }
         final previousLength = tracks.value.length;
         final current = index;
         final advanceFrom = continuation.advanceFrom;
         final advance = advanceFrom != null && advanceFrom == tracks.value.elementAtOrNull(current)?.id;
-        continuation.advanceFrom = null;
         final finished = _processingState == audio.ProcessingState.completed;
         await _addTracks(more);
-        continuation.exhausted = tracks.value.length == previousLength;
+        // 相邻批次可能全是重复歌曲，只有流结束才代表整份歌单已经添加完成。
+        continuation.exhausted = remaining == null && tracks.value.length == previousLength;
         final next = current + 1;
+        if (next < tracks.value.length || continuation.exhausted) continuation.advanceFrom = null;
         if (index == current && next < tracks.value.length &&
             (advance || (_playing &&
                 (finished || _processingState == audio.ProcessingState.completed)))) {
@@ -997,7 +1059,11 @@ class Playback extends BaseAudioHandler {
       if (identical(_continuation, continuation)) {
         continuation.failed = true;
         continuation.advanceFrom = null;
-        message.value = '无法加载更多私人 FM，点击下一首可重试。';
+        continuation.cancelRemaining();
+        continuation.exhausted = continuation.loadMore == null;
+        message.value = remaining == null
+            ? '无法加载更多私人 FM，点击下一首可重试。'
+            : '无法继续添加歌单歌曲。';
       }
     } finally {
       continuation.loading = false;
@@ -1210,7 +1276,7 @@ class Playback extends BaseAudioHandler {
     }
   }
 
-  void saveProgress({Duration? minimumPosition}) {
+  void saveProgress({Duration? minimumPosition, int? appendFrom}) {
     if (_updatingQueue) return;
     final currentPosition = position;
     final savedPosition = minimumPosition != null && currentPosition < minimumPosition
@@ -1218,10 +1284,12 @@ class Playback extends BaseAudioHandler {
         : currentPosition;
     try {
       if (_queueDirty) {
-        _store.replaceQueue(
-          SavedSession(tracks.value, index, savedPosition),
-          originalOrder: _originalQueueOrder,
-        );
+        final session = SavedSession(tracks.value, index, savedPosition);
+        if (appendFrom == null) {
+          _store.replaceQueue(session, originalOrder: _originalQueueOrder);
+        } else {
+          _store.appendQueue(session, appendFrom, originalOrder: _originalQueueOrder);
+        }
         _queueDirty = false;
       } else if (tracks.value.isNotEmpty) {
         _store.savePosition(index, savedPosition);
@@ -1335,6 +1403,8 @@ class Playback extends BaseAudioHandler {
     // 作废正在取播放地址的换队列请求，避免退出时又开始播放。
     _queueReplacement++;
     _queuePreparation.value = null;
+    _continuation?.cancelRemaining();
+    _continuation = null;
     await _stopAndSave();
     await exit();
   }
@@ -1490,11 +1560,18 @@ class Playback extends BaseAudioHandler {
 }
 
 class _QueueContinuation {
-  _QueueContinuation(this.loadMore);
+  _QueueContinuation(this.remaining, this.loadMore, this.isCurrent);
 
-  final Future<List<Track>> Function() loadMore;
+  StreamIterator<List<Track>>? remaining;
+  final Future<List<Track>> Function()? loadMore;
+  final bool Function()? isCurrent;
   bool loading = false;
   bool exhausted = false;
   bool failed = false;
   String? advanceFrom;
+
+  void cancelRemaining() {
+    if (remaining case final iterator?) unawaited(iterator.cancel());
+    remaining = null;
+  }
 }

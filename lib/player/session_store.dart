@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:isolate';
 
 import 'package:audio_service/audio_service.dart' show AudioServiceRepeatMode;
 import 'package:sqlite3/sqlite3.dart';
@@ -30,7 +31,50 @@ class ListeningCount {
 }
 
 class SessionStore {
-  SessionStore(String path) : _database = sqlite3.open(path) {
+  SessionStore(String path) : _path = path, _database = sqlite3.open(path) {
+    try {
+      _database.execute('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+      final version = _database.select('PRAGMA user_version').single['user_version'] as int;
+      if (version < 2) _migrate();
+    } catch (_) {
+      _database.close();
+      rethrow;
+    }
+  }
+
+  void _migrate() {
+    _database.execute('BEGIN IMMEDIATE');
+    try {
+      // 另一个实例可能已在等待写锁时迁移完毕。
+      final version = _database.select('PRAGMA user_version').single['user_version'] as int;
+      if (version == 0) {
+        _createTables();
+        // 旧版没有记录结构版本，可能已拥有部分或全部新增列。
+        _addMissingColumns('queue', {
+          'artist': 'TEXT',
+          'art_uri': 'TEXT',
+          'duration_ms': 'INTEGER',
+          'album_audio_id': 'INTEGER NOT NULL DEFAULT 0',
+          'album_id': 'INTEGER NOT NULL DEFAULT 0',
+          'audio_quality': 'TEXT',
+        });
+        _addMissingColumns('playback_settings', {
+          'volume': 'REAL NOT NULL DEFAULT 1',
+          'audio_quality': "TEXT NOT NULL DEFAULT '128'",
+        });
+      }
+      if (version < 2) {
+        _addMissingColumns('playback', {'revision': 'INTEGER NOT NULL DEFAULT 0'});
+        _database.execute('PRAGMA user_version = 2');
+      }
+      _database.execute('COMMIT');
+    } catch (_) {
+      _database.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  void _createTables() {
     _database.execute('''
       CREATE TABLE IF NOT EXISTS queue (
         slot INTEGER PRIMARY KEY,
@@ -75,18 +119,11 @@ class SessionStore {
         value TEXT NOT NULL
       );
     ''');
-    // 后加的列：老库没有它们，按需补上，否则升级后插不进去。
-    _addColumn('queue', 'artist', 'TEXT');
-    _addColumn('queue', 'art_uri', 'TEXT');
-    _addColumn('queue', 'duration_ms', 'INTEGER');
-    _addColumn('queue', 'album_audio_id', 'INTEGER NOT NULL DEFAULT 0');
-    _addColumn('queue', 'album_id', 'INTEGER NOT NULL DEFAULT 0');
-    _addColumn('queue', 'audio_quality', 'TEXT');
-    _addColumn('playback_settings', 'volume', 'REAL NOT NULL DEFAULT 1');
-    _addColumn('playback_settings', 'audio_quality', "TEXT NOT NULL DEFAULT '128'");
   }
 
   final Database _database;
+  final String _path;
+  int? _positionRevision;
   static const _historyLimit = 100;
 
   String? readPreference(String name) =>
@@ -99,11 +136,13 @@ class SessionStore {
     [name, value],
   );
 
-  void _addColumn(String table, String column, String type) {
-    final columns = _database.select('PRAGMA table_info($table)');
-    final exists = columns.any((row) => row['name'] == column);
-    if (exists) return;
-    _database.execute('ALTER TABLE $table ADD COLUMN $column $type');
+  void _addMissingColumns(String table, Map<String, String> definitions) {
+    final columns = {for (final row in _database.select('PRAGMA table_info($table)')) row['name']};
+    for (final MapEntry(key: name, value: type) in definitions.entries) {
+      if (!columns.contains(name)) {
+        _database.execute('ALTER TABLE $table ADD COLUMN $name $type');
+      }
+    }
   }
 
   SavedSession read() {
@@ -146,17 +185,28 @@ class SessionStore {
     }
   }
 
-  void replaceQueue(SavedSession session, {List<String>? originalOrder}) {
+  void replaceQueue(SavedSession session, {List<String>? originalOrder}) =>
+      _writeQueue(session, originalOrder: originalOrder);
+
+  /// 分批加入歌单时只插入新曲目，前面的槽位已经按相同顺序保存。
+  void appendQueue(SavedSession session, int firstNewSlot, {List<String>? originalOrder}) =>
+      _writeQueue(session, originalOrder: originalOrder, firstNewSlot: firstNewSlot);
+
+  void _writeQueue(
+    SavedSession session, {required List<String>? originalOrder, int? firstNewSlot}
+  ) {
     // 队列和播放位置一起提交，避免重启时位置指向旧队列。
+    final previousRevision = _positionRevision;
     _database.execute('BEGIN');
     try {
-      _database.execute('DELETE FROM queue');
+      if (firstNewSlot == null) _database.execute('DELETE FROM queue');
       final insert = _database.prepare(
         'INSERT INTO queue (slot, id, title, source, lyrics, artist, art_uri, duration_ms, album_audio_id, album_id, audio_quality) '
         'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       );
       try {
-        for (final (slot, track) in session.tracks.indexed) {
+        for (var slot = firstNewSlot ?? 0; slot < session.tracks.length; slot++) {
+          final track = session.tracks[slot];
           insert.execute([
             slot,
             track.id,
@@ -179,21 +229,58 @@ class SessionStore {
       _database.execute('COMMIT');
     } catch (_) {
       _database.execute('ROLLBACK');
+      _positionRevision = previousRevision;
       rethrow;
     }
   }
 
   void savePosition(int index, Duration position) {
-    _database.execute(
+    final rows = _database.select(
       '''
-      INSERT INTO playback VALUES (1, ?, ?)
+      INSERT INTO playback (singleton, queue_index, position_ms, revision) VALUES (1, ?, ?, 1)
       ON CONFLICT (singleton) DO UPDATE SET
         queue_index = excluded.queue_index,
-        position_ms = excluded.position_ms
+        position_ms = excluded.position_ms,
+        revision = playback.revision + 1
+      RETURNING revision
     ''',
       [index, position.inMilliseconds],
     );
+    _positionRevision = rows.single['revision'] as int;
   }
+
+  Future<void> savePeriodicPosition(int index, Duration position) async {
+    final path = _path;
+    if (path == ':memory:' || path.isEmpty) {
+      savePosition(index, position);
+      return;
+    }
+    final revision = _positionRevision ??= _database
+        .select('SELECT revision FROM playback WHERE singleton = 1')
+        .firstOrNull?['revision'] as int?;
+    if (revision == null) return;
+    final milliseconds = position.inMilliseconds;
+    await Isolate.run(() => _writePeriodicPosition(path, index, milliseconds, revision));
+  }
+
+  static void _writePeriodicPosition(String path, int index, int milliseconds, int revision) {
+    final database = sqlite3.open(path, mode: OpenMode.readWrite);
+    try {
+      database.execute('PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 50;');
+      // 更晚的暂停、跳转或换队列会推进版本，旧定时任务不能覆盖它。
+      database.execute(
+        'UPDATE playback SET queue_index = ?, position_ms = ? WHERE singleton = 1 AND revision = ?',
+        [index, milliseconds, revision],
+      );
+    } finally {
+      database.close();
+    }
+  }
+
+  void updateQueueDetails(Track track) => _database.execute(
+    'UPDATE queue SET lyrics = ?, art_uri = ? WHERE id = ?',
+    [track.lyrics, track.artUri?.toString(), track.id],
+  );
 
   ({
     AudioServiceRepeatMode repeatMode,

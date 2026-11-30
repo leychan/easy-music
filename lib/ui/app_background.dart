@@ -7,10 +7,12 @@ class BackgroundStyleScope extends InheritedWidget {
   const BackgroundStyleScope({
     super.key,
     required this.style,
+    this.blur = true,
     required super.child,
   });
 
   final BackgroundStyle style;
+  final bool blur;
 
   static BackgroundStyle of(BuildContext context) =>
       context
@@ -18,9 +20,12 @@ class BackgroundStyleScope extends InheritedWidget {
           ?.style ??
       BackgroundStyle.diffuse;
 
+  static bool blurEnabled(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<BackgroundStyleScope>()?.blur ?? true;
+
   @override
   bool updateShouldNotify(BackgroundStyleScope oldWidget) =>
-      style != oldWidget.style;
+      style != oldWidget.style || blur != oldWidget.blur;
 }
 
 /// 页面和弹出菜单共用背景，切换样式时保留下面的页面和滚动状态。

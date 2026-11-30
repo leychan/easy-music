@@ -2,6 +2,8 @@ import 'dart:ui' show ImageFilter;
 
 import 'package:material_ui/material_ui.dart';
 
+import 'app_background.dart';
+
 const double glassBarMaxWidth = 520;
 
 /// 播放条和标签栏共用半透明底座，圆角内才绘制磨砂和高光。
@@ -15,6 +17,7 @@ class GlassSurface extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final light = colors.brightness == Brightness.light;
+    final blur = BackgroundStyleScope.blurEnabled(context);
     final rim = Colors.white.withValues(alpha: light ? 0.85 : 0.20);
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -48,7 +51,8 @@ class GlassSurface extends StatelessWidget {
               ),
             ),
             Positioned.fill(
-              child: BackdropFilter(
+              child: BackdropFilter.grouped(
+                enabled: blur,
                 filter: ImageFilter.blur(sigmaX: 4, sigmaY: 4),
                 child: DecoratedBox(
                   decoration: BoxDecoration(
@@ -58,8 +62,8 @@ class GlassSurface extends StatelessWidget {
                       begin: Alignment.topCenter,
                       end: Alignment.bottomCenter,
                       colors: [
-                        colors.surface.withValues(alpha: light ? 0.48 : 0.56),
-                        colors.surfaceContainerHigh.withValues(alpha: 0.24),
+                        colors.surface.withValues(alpha: blur ? (light ? 0.48 : 0.56) : 0.80),
+                        colors.surfaceContainerHigh.withValues(alpha: blur ? 0.24 : 0.62),
                       ],
                     ),
                   ),

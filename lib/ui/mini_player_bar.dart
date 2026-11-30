@@ -287,7 +287,7 @@ class _SpinningCoverState extends State<_SpinningCover>
   Widget build(BuildContext context) => RepaintBoundary(
     child: RotationTransition(
       turns: _turns,
-      child: Cover(
+      child: Cover.thumbnail(
         url: widget.url,
         size: _coverSize,
         radius: _coverSize / 2,

@@ -193,17 +193,28 @@ class Account extends ChangeNotifier {
 
   Future<void> _restore() async {
     try {
-      _device = await _loadDevice();
-      // 测试可以注入现成的客户端（例如带 mock 传输层），正常运行才自建。
-      _client ??= KugouClient(_device!);
-      await _loadSession();
-      _autoDailyVip = await _storage.read(key: _autoDailyVipKey) != 'false';
+      await Future.wait([_restoreClientAndSession(), _restoreDailyVipSetting()]);
     } catch (_) {
       storageWarning = '无法读取本机保存的登录状态。';
     } finally {
       loading = false;
       _publish();
     }
+  }
+
+  Future<void> _restoreClientAndSession() async {
+    final clientReady = _loadDevice().then((device) {
+      _device = device;
+      // 测试可以注入现成的客户端（例如带 mock 传输层），正常运行才自建。
+      _client ??= KugouClient(device);
+    });
+    // 会话读取与设备读取无关，但应用会话前需要先准备好客户端。
+    final (_, raw) = await (clientReady, _storage.read(key: _sessionKey)).wait;
+    await _loadSession(raw);
+  }
+
+  Future<void> _restoreDailyVipSetting() async {
+    _autoDailyVip = await _storage.read(key: _autoDailyVipKey) != 'false';
   }
 
   /// 设备标识丢失时重新生成：酷狗会把它当成新设备，登录需要重做。
@@ -232,8 +243,7 @@ class Account extends ChangeNotifier {
     return device;
   }
 
-  Future<void> _loadSession() async {
-    final raw = await _storage.read(key: _sessionKey);
+  Future<void> _loadSession(String? raw) async {
     if (raw == null) return;
     KugouSession restored;
     try {

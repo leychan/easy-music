@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../music/song.dart' show resolveCoverUrl;
+import 'cover_image.dart';
 
 /// 网络封面。加载失败或没有地址时退回一个图标占位，
 /// 避免列表里出现空白的方块。
@@ -49,12 +50,12 @@ class Cover extends StatelessWidget {
         height: size,
         child: image.isEmpty
             ? placeholder
-            : Image.network(
-                image,
+            : Image(
+                image: ResizeImage.resizeIfNeeded(
+                  _isThumbnail ? (size! * MediaQuery.devicePixelRatioOf(context)).ceil() : null,
+                  null, CoverImage(image),
+                ),
                 fit: BoxFit.cover,
-                cacheWidth: _isThumbnail
-                    ? (size! * MediaQuery.devicePixelRatioOf(context)).ceil()
-                    : null,
                 errorBuilder: (_, _, _) => placeholder,
                 // 列表滚动时避免图片淡入造成闪烁。
                 frameBuilder: (context, child, frame, synchronous) =>

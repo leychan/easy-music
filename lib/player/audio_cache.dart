@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data' show BytesBuilder;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
@@ -27,6 +28,10 @@ class AudioCache {
   static final _byteRange = RegExp(r'^bytes=(\d*)-(\d*)$');
   static final _contentRange = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$');
   static const _maxPendingFiles = 8;
+  static const _scanBatchSize = 16;
+  static const _writeBatchBytes = 128 * 1024;
+  static const _maxBufferedBytes = 8 * _mib;
+  static const _touchInterval = Duration(minutes: 2);
   static const _playlistExtensions = {'.m3u8', '.m3u', '.mpd', '.pls'};
 
   final Directory _directory;
@@ -39,6 +44,7 @@ class AudioCache {
   final _routes = <String, Track>{};
   final _entries = <String, _CacheEntry>{};
   late final HttpServer _server;
+  late final Future<void> _initialScan;
   late final _usage = ValueNotifier<AudioCacheUsage>((
     limitMiB: _limitMiB,
     bytes: 0,
@@ -47,8 +53,10 @@ class AudioCache {
   int _limitMiB;
   int _bytes = 0;
   int _generation = 0;
+  int _bufferedBytes = 0;
   final _writes = <String, _CacheWrite>{};
   bool _closed = false;
+  bool _scanning = true;
 
   ValueListenable<AudioCacheUsage> get usage => _usage;
   int get _limit => _limitMiB * _mib;
@@ -64,27 +72,61 @@ class AudioCache {
       limitsMiB.contains(limit) ? limit! : _defaultLimit,
     );
     await directory.create(recursive: true);
-    await for (final entity in directory.list(followLinks: false)) {
-      if (entity is! File) continue;
-      final name = p.basename(entity.path);
-      if (name.startsWith('pending-') && name.endsWith('.part')) {
-        await entity.delete();
-      } else if (_cacheName.hasMatch(name)) {
-        final stat = await entity.stat();
-        if (stat.type != FileSystemEntityType.file) continue;
-        cache._entries[p.basenameWithoutExtension(name)] = _CacheEntry(
-          entity,
-          stat.size,
-          stat.modified,
-        );
-        cache._bytes += stat.size;
-      }
-    }
-    await cache._trim(cache._limit);
-    cache._publishUsage();
     cache._server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     cache._server.listen(cache._serve);
+    cache._initialScan = cache._scanDirectory();
     return cache;
+  }
+
+  Future<void> _scanDirectory() async {
+    final batch = <File>[];
+    try {
+      await for (final entity in _directory.list(followLinks: false)) {
+        if (_closed) return;
+        if (entity is! File) continue;
+        batch.add(entity);
+        if (batch.length == _scanBatchSize) {
+          await _scanFiles(batch);
+          batch.clear();
+        }
+      }
+      if (batch.isNotEmpty) await _scanFiles(batch);
+      await _lock.synchronized(() async {
+        if (!_closed) await _makeRoom(0);
+      });
+    } on FileSystemException catch (error) {
+      debugPrint('Cannot scan audio cache: ${error.runtimeType}');
+    } finally {
+      _scanning = false;
+      _publishUsage();
+    }
+  }
+
+  Future<void> _scanFiles(List<File> files) => _lock.synchronized(() async {
+    // 分批释放锁，让启动时的播放请求能先找到自己需要的缓存。
+    if (_closed) return;
+    final activeFiles = {for (final write in _writes.values) write.partial.path};
+    await Future.wait(files.map((file) async {
+      final name = p.basename(file.path);
+      try {
+        if (_cacheName.hasMatch(name)) {
+          await _indexFile(p.basenameWithoutExtension(name), file);
+        } else if (name.startsWith('pending-') && name.endsWith('.part') &&
+            !activeFiles.contains(file.path)) {
+          await file.delete();
+        }
+      } on FileSystemException {
+        // 文件可能已被系统清理，继续扫描其他文件。
+      }
+    }));
+  });
+
+  Future<_CacheEntry?> _indexFile(String key, File file) async {
+    if (_entries[key] case final existing?) return existing;
+    final stat = await file.stat();
+    if (stat.type != FileSystemEntityType.file) return null;
+    _bytes += stat.size;
+    return _entries[key] = _CacheEntry(file, stat.size, stat.modified);
   }
 
   bool canProxyTrack(Track track) =>
@@ -143,32 +185,38 @@ class AudioCache {
     return _hash([track.source.toString()]);
   }
 
-  Future<void> setLimit(int limitMiB) => _lock.synchronized(() async {
+  Future<void> setLimit(int limitMiB) async {
     if (!limitsMiB.contains(limitMiB)) throw ArgumentError.value(limitMiB);
-    _store.savePreference(_preference, '$limitMiB');
-    _limitMiB = limitMiB;
-    if (limitMiB == 0) _generation++;
-    try {
-      for (final writing in _writes.values.toList()) {
-        if (writing.expected > _limit) await _discardWrite(writing);
+    await _initialScan;
+    await _lock.synchronized(() async {
+      _store.savePreference(_preference, '$limitMiB');
+      _limitMiB = limitMiB;
+      if (limitMiB == 0) _generation++;
+      try {
+        for (final writing in _writes.values.toList()) {
+          if (writing.expected > _limit) await _discardWrite(writing);
+        }
+        await _makeRoom(0);
+      } finally {
+        _publishUsage();
       }
-      await _makeRoom(0);
-    } finally {
-      _publishUsage();
-    }
-  });
+    });
+  }
 
-  Future<void> clear() => _lock.synchronized(() async {
-    _generation++;
-    try {
-      for (final writing in _writes.values.toList()) {
-        await _discardWrite(writing);
+  Future<void> clear() async {
+    await _initialScan;
+    await _lock.synchronized(() async {
+      _generation++;
+      try {
+        for (final writing in _writes.values.toList()) {
+          await _discardWrite(writing);
+        }
+        await _trim(0);
+      } finally {
+        _publishUsage();
       }
-      await _trim(0);
-    } finally {
-      _publishUsage();
-    }
-  });
+    });
+  }
 
   void _publishUsage() => _usage.value = (
     limitMiB: _limitMiB,
@@ -207,6 +255,9 @@ class AudioCache {
       final key = _key(track);
       final cached = await _openCached(key);
       if (cached != null) {
+        if (cached.touch case final entry?) {
+          unawaited(_touchCachedFile(entry.file, entry.persistedUse));
+        }
         await _serveCached(request, cached.file, cached.bytes, cached.etag);
       } else if (request.uri.queryParameters['cachedOnly'] == '1') {
         response.statusCode = HttpStatus.notFound;
@@ -230,9 +281,19 @@ class AudioCache {
     }
   }
 
-  Future<({RandomAccessFile file, int bytes, String? etag})?> _openCached(String key) =>
+  Future<({RandomAccessFile file, int bytes, String? etag, _CacheEntry? touch})?> _openCached(String key) =>
       _lock.synchronized(() async {
-        final entry = _limit == 0 ? null : _entries[key];
+        if (_limit == 0) return null;
+        var entry = _entries[key];
+        if (entry == null && _scanning) {
+          // 扫描尚未走到这首歌时，直接查询对应文件，也能在断网时立即播放。
+          try {
+            entry = await _indexFile(key, File(p.join(_directory.path, '$key.audio')));
+            if (entry != null) _publishUsage();
+          } on FileSystemException {
+            // 单个缓存文件不可读时继续尝试在线音源。
+          }
+        }
         if (entry == null) return null;
         RandomAccessFile file;
         try {
@@ -245,13 +306,18 @@ class AudioCache {
           return null;
         }
         entry.used = DateTime.now();
-        try {
-          await entry.file.setLastModified(entry.used);
-        } on FileSystemException {
-          // 更新时间失败时，本次播放仍可使用已打开的文件。
-        }
-        return (file: file, bytes: entry.bytes, etag: entry.etag);
+        final touch = entry.used.difference(entry.persistedUse) >= _touchInterval;
+        if (touch) entry.persistedUse = entry.used;
+        return (file: file, bytes: entry.bytes, etag: entry.etag, touch: touch ? entry : null);
       });
+
+  Future<void> _touchCachedFile(File file, DateTime used) async {
+    try {
+      await file.setLastModified(used);
+    } on FileSystemException {
+      // 淘汰可能已删除文件，已打开的音频文件仍然可播放。
+    }
+  }
 
   Future<void> _serveCached(
     HttpRequest request,
@@ -334,20 +400,56 @@ class AudioCache {
       await upstream.drain<void>();
       return;
     }
+    final body = upstream.timeout(const Duration(seconds: 30));
     final range = _audioRange(upstream);
-    final writing = range == null ? null : await _beginWrite(
+    if (range == null || range.total > _limit || generation != _generation) {
+      await response.addStream(body);
+      return;
+    }
+    final writing = _beginWrite(
       key, origin, upstream.headers.value(HttpHeaders.etagHeader), range.total, generation,
     );
-    final body = upstream.timeout(const Duration(seconds: 30));
-    var offset = range?.start ?? 0;
-    await response.addStream(
-      writing == null ? body : body.asyncMap((chunk) async {
+    final buffer = BytesBuilder(copy: false);
+    var offset = range.start;
+    var caching = true;
+    void flushCache() {
+      if (buffer.isEmpty) return;
+      final bytes = buffer.takeBytes();
+      unawaited(_writeBuffered(writing, offset - bytes.length, offset, bytes));
+    }
+
+    try {
+      await response.addStream(body.map((chunk) {
+        if (!caching) return chunk;
         final end = offset + chunk.length;
-        if (end <= range!.end) await _writeChunk(writing, offset, end, chunk);
+        if (end > range.end || generation != _generation ||
+            _bufferedBytes + chunk.length > _maxBufferedBytes) {
+          // 磁盘来不及写时保留已排队的片段，让播放继续并等待下次请求补齐。
+          flushCache();
+          caching = false;
+          return chunk;
+        }
+        buffer.add(chunk);
+        _bufferedBytes += chunk.length;
         offset = end;
+        if (buffer.length >= _writeBatchBytes) flushCache();
         return chunk;
-      }),
-    );
+      }));
+    } finally {
+      flushCache();
+    }
+  }
+
+  Future<void> _writeBuffered(
+    Future<_CacheWrite?> pending, int start, int end, List<int> bytes,
+  ) async {
+    try {
+      if (await pending case final writing?) await _writeChunk(writing, start, end, bytes);
+    } on FileSystemException {
+      // 缓存写入独立于响应，磁盘故障只影响该片段。
+    } finally {
+      _bufferedBytes -= bytes.length;
+    }
   }
 
   Future<HttpClientResponse> _openOrigin(
@@ -505,6 +607,7 @@ class AudioCache {
     _closed = true;
     _client.close(force: true);
     await _server.close(force: true);
+    await _initialScan;
     await _lock.synchronized(() async {
       for (final writing in _writes.values.toList()) {
         await _discardWrite(writing);
@@ -514,12 +617,14 @@ class AudioCache {
 }
 
 class _CacheEntry {
-  _CacheEntry(this.file, this.bytes, this.used, {this.etag});
+  _CacheEntry(this.file, this.bytes, this.used, {this.etag})
+      : persistedUse = used;
 
   final File file;
   final int bytes;
   final String? etag;
   DateTime used;
+  DateTime persistedUse;
 }
 
 class _CacheWrite {

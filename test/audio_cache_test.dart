@@ -100,8 +100,8 @@ void main() {
     await cache.close();
     cache = await AudioCache.open(directory, store);
     await origin.close(force: true);
-    expect(cache.usage.value.tracks, 1);
     expect(await read(await response(song)), audio);
+    expect(cache.usage.value.tracks, 1);
     expect(await read(await readCached()), audio);
 
     final partial = await response(song, range: 'bytes=100-199');
@@ -174,6 +174,28 @@ void main() {
     expect(originRequests, 4);
   });
 
+  test('大量小包原样转发，跨批次拼接后可离线播放', () async {
+    final samples = List<int>.generate(450 * 1024, (index) => (index ~/ 97 + index) % 256);
+    serve = (request) async {
+      final response = request.response;
+      response.headers.contentType = ContentType('audio', 'mpeg');
+      response.contentLength = samples.length;
+      response.bufferOutput = false;
+      for (var offset = 0; offset < samples.length; offset += 4096) {
+        final end = (offset + 4096).clamp(0, samples.length);
+        response.add(samples.sublist(offset, end));
+        await response.flush();
+      }
+      await response.close();
+    };
+    final song = track('batches');
+    expect(await read(await response(song)), samples);
+    await waitForTracks(1);
+    await origin.close(force: true);
+    expect(await read(await response(song)), samples);
+    expect(originRequests, 1);
+  });
+
   test('两首歌同时读取时各自写入缓存', () async {
     final resume = Completer<void>();
     serve = (request) async {
@@ -215,10 +237,6 @@ void main() {
     final song = track('clear');
     final fetching = read(await response(song));
     try {
-      expect(
-        directory.listSync().any((entry) => entry.path.endsWith('.part')),
-        isTrue,
-      );
       await cache.clear();
     } finally {
       resume.complete();

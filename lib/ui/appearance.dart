@@ -9,7 +9,7 @@ import 'linux_autostart.dart';
 import 'music_toast.dart';
 import 'workspace_page.dart';
 
-typedef AppearanceOptions = ({ThemeMode mode, Color color, BackgroundStyle background});
+typedef AppearanceOptions = ({ThemeMode mode, Color color, BackgroundStyle background, bool blur});
 
 class Appearance extends ValueNotifier<AppearanceOptions> {
   Appearance(this._store) : super(_restore(_store));
@@ -26,6 +26,7 @@ class Appearance extends ValueNotifier<AppearanceOptions> {
     mode: ThemeMode.system,
     color: Platform.isLinux ? desktopColor : defaultColor,
     background: BackgroundStyle.diffuse,
+    blur: true,
   );
 
   static AppearanceOptions _restore(SessionStore store) {
@@ -46,17 +47,19 @@ class Appearance extends ValueNotifier<AppearanceOptions> {
         mode: mode ?? defaults.mode,
         color: color is int ? Color(color) : defaultColor,
         background: background ?? defaults.background,
+        blur: json['blur'] != false,
       );
     } on FormatException {
       return defaults;
     }
   }
 
-  void update({ThemeMode? mode, Color? color, BackgroundStyle? background}) {
+  void update({ThemeMode? mode, Color? color, BackgroundStyle? background, bool? blur}) {
     final next = (
       mode: mode ?? value.mode,
       color: color ?? value.color,
       background: background ?? value.background,
+      blur: blur ?? value.blur,
     );
     _store.savePreference(
       'appearance',
@@ -64,6 +67,7 @@ class Appearance extends ValueNotifier<AppearanceOptions> {
         'mode': next.mode.name,
         'color': next.color.toARGB32(),
         'background': next.background.name,
+        'blur': next.blur,
       }),
     );
     value = next;
@@ -87,9 +91,10 @@ void _updateAppearance(
   ThemeMode? mode,
   Color? color,
   BackgroundStyle? background,
+  bool? blur,
 }) {
   try {
-    appearance.update(mode: mode, color: color, background: background);
+    appearance.update(mode: mode, color: color, background: background, blur: blur);
   } catch (_) {
     showMusicNotice(context, '无法保存外观设置。');
   }
@@ -138,6 +143,13 @@ class AppearancePage extends StatelessWidget {
                     },
                   ),
               ],
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('背景模糊'),
+              subtitle: const Text('用于底部玻璃控件和播放页封面背景'),
+              value: options.blur,
+              onChanged: (enabled) => _updateAppearance(context, appearance, blur: enabled),
             ),
             if (Platform.isLinux) ...[
               const SizedBox(height: 16),

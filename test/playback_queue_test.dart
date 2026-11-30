@@ -266,6 +266,32 @@ void main() {
     expect(player.mediaItem.value?.id, 'new');
   });
 
+  test('整单播放先开播，追加时保持选曲，清空会取消剩余批次', () async {
+    _NativePlayer();
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final player = Playback(store);
+    final batches = StreamController<List<Track>>();
+    addTearDown(batches.close);
+    final ready = player.playbackState.firstWhere(
+      (state) => state.playing && state.processingState == AudioProcessingState.ready,
+    );
+    expect(await player.replaceTracks([track('first')], remaining: StreamIterator(batches.stream)), isTrue);
+    await ready.timeout(const Duration(seconds: 2));
+    expect(player.tracks.value.map((item) => item.id), ['first']);
+
+    final appended = player.queue.firstWhere((queue) => queue.length == 2);
+    batches.add([track('second')]);
+    await appended.timeout(const Duration(seconds: 2));
+    expect(player.trackPlayback, (trackId: 'first', playing: true));
+    expect(store.read().tracks.map((item) => item.id), ['first', 'second']);
+
+    await player.clearQueue();
+    expect(batches.hasListener, isFalse);
+    batches.add([track('late')]);
+    expect(store.read().tracks, isEmpty);
+  });
+
   test('FM 播完前一批后接上下一首，清空后丢弃在途推荐', () async {
     final native = _NativePlayer();
     final store = SessionStore(':memory:');

@@ -66,6 +66,24 @@ void main() {
     expect(saved.position, const Duration(seconds: 5));
   });
 
+  test('后台进度能保存，较早的定时写入不会覆盖换队列后的进度', () async {
+    final directory = Directory.systemTemp.createTempSync('easy-music-progress-test-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final store = SessionStore('${directory.path}/player.sqlite3');
+    addTearDown(store.close);
+    final first = Track.online('first', 'https://example.org/first.mp3');
+    final second = Track.online('second', 'https://example.org/second.mp3');
+    store.replaceQueue(SavedSession([first], 0, Duration.zero));
+    await store.savePeriodicPosition(0, const Duration(seconds: 3));
+    expect(store.read().position, const Duration(seconds: 3));
+
+    final pending = store.savePeriodicPosition(0, const Duration(seconds: 10));
+    store.replaceQueue(SavedSession([second], 0, const Duration(seconds: 1)));
+    await pending;
+    expect(store.read().tracks.single.id, second.id);
+    expect(store.read().position, const Duration(seconds: 1));
+  });
+
   test('旧数据库保留模式和倍速，新增音量可保存并恢复', () async {
     final directory = Directory.systemTemp.createTempSync('easy-music-test-');
     addTearDown(() => directory.deleteSync(recursive: true));
@@ -81,6 +99,10 @@ void main() {
     ''');
     old.close();
     final store = SessionStore(path);
+    final schema = sqlite3.open(path);
+    expect(schema.select('PRAGMA user_version').single['user_version'], 2);
+    expect(schema.select('PRAGMA journal_mode').single['journal_mode'], 'wal');
+    schema.close();
     expect(
       store.readSettings(),
       (
@@ -248,6 +270,44 @@ void main() {
 
     expect(player.tracks.value.map((track) => track.id), [first.id, second.id]);
     expect(store.read().tracks.map((track) => track.id), [first.id, second.id]);
+  });
+
+  test('补齐歌词和封面只更新对应队列和历史记录', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final directory = Directory.systemTemp.createTempSync('easy-music-details-test-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final path = '${directory.path}/player.sqlite3';
+    final store = SessionStore(path);
+    addTearDown(store.close);
+    final player = Playback(store);
+    final first = Track.online('kg:first', 'https://example.org/first.mp3');
+    final second = Track.online('kg:second', 'https://example.org/second.mp3');
+    final playedAt = DateTime(2026, 11, 22);
+    store.recordPlayed(first, playedAt);
+    await player.addTracks([first, second]);
+
+    final database = sqlite3.open(path);
+    database.execute('''
+      CREATE TRIGGER keep_queue BEFORE DELETE ON queue
+      BEGIN SELECT RAISE(ABORT, 'queue must not be rewritten'); END;
+    ''');
+    database.close();
+
+    const lyrics = '[00:01]歌词';
+    final cover = Uri.parse('https://example.org/cover.jpg');
+    await player.setLyrics(first, lyrics);
+    await player.setArtwork(first, cover);
+    final saved = store.read();
+    expect(saved.tracks.map((track) => track.id), [first.id, second.id]);
+    expect(saved.tracks.first.lyrics, lyrics);
+    expect(saved.tracks.first.artUri, cover);
+    expect(saved.tracks.last.lyrics, isNull);
+    for (final entry in [player.history.value.single, store.readHistory().single]) {
+      expect(entry.playedAt, playedAt);
+      expect(entry.track.source.toString(), 'kugou:first');
+      expect(entry.track.lyrics, lyrics);
+      expect(entry.track.artUri, cover);
+    }
   });
 
   test('音频地址要求 HTTPS 并保留查询参数', () {

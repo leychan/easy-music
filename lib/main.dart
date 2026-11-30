@@ -16,8 +16,37 @@ import 'ui/appearance.dart';
 import 'ui/external_actions.dart';
 import 'ui/player_page.dart';
 
-Future<void> main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  runApp(const _Startup());
+}
+
+class _Startup extends StatefulWidget {
+  const _Startup();
+
+  @override
+  State<_Startup> createState() => _StartupState();
+}
+
+class _StartupState extends State<_Startup> {
+  EasyMusicApp _app = const EasyMusicApp(starting: true);
+
+  @override
+  void initState() {
+    super.initState();
+    // 先提交一个 Flutter 帧，让启动状态可见，再打开数据库和恢复播放器。
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final app = await _initialize();
+      if (mounted) setState(() => _app = app);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => _app;
+}
+
+Future<EasyMusicApp> _initialize() async {
   Playback? playback;
   Appearance? appearance;
   SessionStore? sessionStore;
@@ -32,6 +61,8 @@ Future<void> main() async {
       }
     }
 
+    // 缓存目录和播放器数据库互不依赖，提前发出平台目录查询。
+    final cacheDirectory = _audioCacheDirectory();
     final support = await getApplicationSupportDirectory();
     await support.create(recursive: true);
     final session = SessionStore(p.join(support.path, 'player.sqlite3'));
@@ -39,8 +70,9 @@ Future<void> main() async {
     appearance = Appearance(session);
     AudioCache? audioCache;
     try {
-      final cache = await getApplicationCacheDirectory();
-      audioCache = await AudioCache.open(Directory(p.join(cache.path, 'music-audio')), session);
+      if (await cacheDirectory case final directory?) {
+        audioCache = await AudioCache.open(directory, session);
+      }
     } on Exception catch (error) {
       // 缓存目录不可用时，播放器仍然可以直接播放在线音源。
       debugPrint('Cannot start audio cache: ${error.runtimeType}');
@@ -67,9 +99,19 @@ Future<void> main() async {
     debugPrint('Easy Music failed to start: $error\n$stack');
     errorMessage ??= '无法启动播放器。请重新打开应用。';
   }
-  runApp(EasyMusicApp(
+  return EasyMusicApp(
     playback: playback, startupError: errorMessage, appearance: appearance, sessionStore: sessionStore,
-  ));
+  );
+}
+
+Future<Directory?> _audioCacheDirectory() async {
+  try {
+    final cache = await getApplicationCacheDirectory();
+    return Directory(p.join(cache.path, 'music-audio'));
+  } on Exception catch (error) {
+    debugPrint('Cannot locate audio cache: ${error.runtimeType}');
+    return null;
+  }
 }
 
 void _bindTrayPlayback(Playback player) {
@@ -109,12 +151,16 @@ void _bindTrayPlayback(Playback player) {
 }
 
 class EasyMusicApp extends StatelessWidget {
-  const EasyMusicApp({super.key, this.playback, this.startupError, this.appearance, this.sessionStore});
+  const EasyMusicApp({
+    super.key, this.playback, this.startupError, this.appearance, this.sessionStore,
+    this.starting = false,
+  });
 
   final Playback? playback;
   final String? startupError;
   final Appearance? appearance;
   final SessionStore? sessionStore;
+  final bool starting;
 
   @override
   Widget build(BuildContext context) {
@@ -150,7 +196,9 @@ class EasyMusicApp extends StatelessWidget {
       theme: theme(Brightness.light),
       darkTheme: theme(Brightness.dark),
       themeMode: options.mode,
-      builder: (context, child) => BackgroundStyleScope(style: options.background, child: child!),
+      builder: (context, child) => BackgroundStyleScope(
+        style: options.background, blur: options.blur, child: child!,
+      ),
       home: player != null
           ? PlayerPage(player: player, appearance: appearance, sessionStore: sessionStore)
           : AppBackground(
@@ -159,7 +207,9 @@ class EasyMusicApp extends StatelessWidget {
                 body: Center(
                   child: Padding(
                     padding: const EdgeInsets.all(24),
-                    child: Text(startupError ?? '无法启动播放器。'),
+                    child: starting
+                        ? const CircularProgressIndicator(semanticsLabel: '正在启动播放器')
+                        : Text(startupError ?? '无法启动播放器。'),
                   ),
                 ),
               ),

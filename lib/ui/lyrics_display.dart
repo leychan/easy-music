@@ -40,6 +40,8 @@ class _SyncedLyricsState extends State<SyncedLyrics>
   late StreamSubscription<PlaybackUiState> _playbackStates;
   late int _active;
   Duration? _highlightEnd;
+  Object _anchorRevision = Object();
+  double _previousScrollPixels = 0;
   double _initialScrollOffset = 0;
   bool _reduceMotion = false;
 
@@ -66,7 +68,7 @@ class _SyncedLyricsState extends State<SyncedLyrics>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.lines != widget.lines || oldWidget.player != widget.player) {
       _rowKeys.clear();
-      _initialScrollOffset = 0;
+      _recenter(0);
       _resetHighlight();
     }
     if (oldWidget.player != widget.player) {
@@ -123,14 +125,15 @@ class _SyncedLyricsState extends State<SyncedLyrics>
     final offset = _transitionOffset(active);
     setState(() {
       _active = active;
-      _initialScrollOffset = offset;
+      _recenter(offset);
     });
     if (offset == 0) return;
+    final revision = _anchorRevision;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
           _active != active ||
           !_scroll.hasClients ||
-          _initialScrollOffset != offset) {
+          !identical(_anchorRevision, revision)) {
         return;
       }
       final remaining = _offsetFromCenter(active);
@@ -151,6 +154,12 @@ class _SyncedLyricsState extends State<SyncedLyrics>
         ));
       }
     });
+  }
+
+  void _recenter(double offset) {
+    _anchorRevision = Object();
+    _previousScrollPixels = _scroll.hasClients ? _scroll.position.pixels : 0;
+    _initialScrollOffset = offset;
   }
 
   // 矮屏里下一句可能在视口外，从边缘滑入。远距离跳转直接定位。
@@ -226,26 +235,29 @@ class _SyncedLyricsState extends State<SyncedLyrics>
     }
     const current = ValueKey('current-lyrics');
     final start = math.max(_active, 0);
-    final viewport = LayoutBuilder(
+    return LayoutBuilder(
       key: _viewportKey,
       builder: (context, constraints) => CustomScrollView(
-        key: ValueKey(_active),
         controller: _scroll,
         center: current,
         anchor: 0.5,
         primary: false,
         slivers: [
           SliverList.builder(
+            addRepaintBoundaries: !widget.stage,
             itemCount: start,
             itemBuilder: (context, index) =>
                 _lyricRow(theme, start - index - 1, false),
           ),
           _CenteredLyricSliver(
             key: current,
+            anchorRevision: _anchorRevision,
+            previousScrollPixels: _previousScrollPixels,
             initialScrollOffset: _initialScrollOffset,
             child: _lyricRow(theme, start, _active >= 0),
           ),
           SliverList.builder(
+            addRepaintBoundaries: !widget.stage,
             itemCount: lines.length - start - 1,
             itemBuilder: (context, index) =>
                 _lyricRow(theme, start + index + 1, false),
@@ -256,26 +268,6 @@ class _SyncedLyricsState extends State<SyncedLyrics>
           ),
         ],
       ),
-    );
-    if (!widget.stage) return viewport;
-    // 上下沿淡出，歌词滑入和滑出时不会在视口边缘突然断开。
-    return ShaderMask(
-      blendMode: BlendMode.dstIn,
-      shaderCallback: (bounds) {
-        final fade = math.min(16 / bounds.height, 0.16);
-        return LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: const [
-            Colors.transparent,
-            Colors.white,
-            Colors.white,
-            Colors.transparent,
-          ],
-          stops: [0, fade, 1 - fade, 1],
-        ).createShader(bounds);
-      },
-      child: viewport,
     );
   }
 
@@ -337,8 +329,51 @@ class _SyncedLyricsState extends State<SyncedLyrics>
     return SizedBox(
       key: key,
       width: double.infinity,
-      child: label,
+      child: _LyricEdgeFade(child: RepaintBoundary(child: label)),
     );
+  }
+}
+
+class _LyricEdgeFade extends SingleChildRenderObjectWidget {
+  const _LyricEdgeFade({required super.child});
+
+  @override
+  RenderObject createRenderObject(BuildContext context) => _RenderLyricEdgeFade();
+}
+
+class _RenderLyricEdgeFade extends RenderProxyBox {
+  @override
+  bool get alwaysNeedsCompositing => child != null;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final RenderObject? viewport = RenderAbstractViewport.maybeOf(this);
+    if (child == null || viewport is! RenderBox || !viewport.hasSize || viewport.size.isEmpty) {
+      layer = null;
+      super.paint(context, offset);
+      return;
+    }
+    final height = viewport.size.height;
+    final fade = math.min(16 / height, 0.16);
+    final top = localToGlobal(Offset.zero, ancestor: viewport).dy;
+    // 只给靠近上下边缘的行加遮罩。居中的逐字歌词可以单独重绘。
+    if (top >= height * fade && top + size.height <= height * (1 - fade)) {
+      layer = null;
+      super.paint(context, offset);
+      return;
+    }
+    final mask = (layer as ShaderMaskLayer?) ?? ShaderMaskLayer();
+    mask
+      ..blendMode = BlendMode.dstIn
+      ..maskRect = offset & size
+      ..shader = LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: const [Colors.transparent, Colors.white, Colors.white, Colors.transparent],
+        stops: [0, fade, 1 - fade, 1],
+      ).createShader(Rect.fromLTWH(0, -top, size.width, height));
+    layer = mask;
+    context.pushLayer(mask, super.paint, offset);
   }
 }
 
@@ -346,21 +381,38 @@ class _CenteredLyricSliver extends SliverToBoxAdapter {
   const _CenteredLyricSliver({
     required super.key,
     required super.child,
+    required this.anchorRevision,
+    required this.previousScrollPixels,
     required this.initialScrollOffset,
   });
 
+  final Object anchorRevision;
+  final double previousScrollPixels;
   final double initialScrollOffset;
 
   @override
   RenderSliverToBoxAdapter createRenderObject(BuildContext context) =>
-      _RenderCenteredLyricSliver(initialScrollOffset);
+      _RenderCenteredLyricSliver(anchorRevision, previousScrollPixels - initialScrollOffset);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderCenteredLyricSliver renderObject) {
+    renderObject.recenter(anchorRevision, previousScrollPixels - initialScrollOffset);
+  }
 }
 
 class _RenderCenteredLyricSliver extends RenderSliverToBoxAdapter {
-  _RenderCenteredLyricSliver(double initialScrollOffset)
-    : _appliedCorrection = -initialScrollOffset;
+  _RenderCenteredLyricSliver(this._revision, this._appliedCorrection);
 
+  Object _revision;
   double _appliedCorrection;
+
+  void recenter(Object revision, double previousCorrection) {
+    if (identical(_revision, revision)) return;
+    _revision = revision;
+    // 换句时重置锚点坐标，保留原滚动位置来做过渡。
+    _appliedCorrection = previousCorrection;
+    markNeedsLayout();
+  }
 
   @override
   void performLayout() {
@@ -394,46 +446,67 @@ class _KaraokeLine extends StatefulWidget {
 }
 
 class _KaraokeLineState extends State<_KaraokeLine> {
-  _KaraokeHighlight? _painter;
+  late _KaraokeHighlight _painter;
+  Object? _painterSettings;
 
   @override
-  Widget build(BuildContext context) {
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _updatePainter();
+  }
+
+  @override
+  void didUpdateWidget(covariant _KaraokeLine oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _updatePainter();
+  }
+
+  void _updatePainter() {
     final defaults = DefaultTextStyle.of(context);
     final baseStyle = defaults.style.merge(widget.style);
     final style = MediaQuery.boldTextOf(context)
         ? baseStyle.copyWith(fontWeight: FontWeight.bold)
         : baseStyle;
-    final text = widget.line.text;
-    _painter?.dispose();
-    _painter = _KaraokeHighlight(
-      widget.line.words,
-      widget.position,
-      TextPainter(
-        text: TextSpan(
-          text: text,
-          style: style.copyWith(color: widget.highlight),
-        ),
-        textAlign: widget.textAlign,
-        textDirection: Directionality.of(context),
-        textScaler: MediaQuery.textScalerOf(context),
-        locale: Localizations.maybeLocaleOf(context),
-        textWidthBasis: defaults.textWidthBasis,
-        textHeightBehavior:
-            defaults.textHeightBehavior ??
-            DefaultTextHeightBehavior.maybeOf(context),
-      ),
+    final settings = (
+      line: widget.line,
+      position: widget.position,
+      style: style.copyWith(color: widget.highlight),
+      align: widget.textAlign,
+      direction: Directionality.of(context),
+      scaler: MediaQuery.textScalerOf(context),
+      locale: Localizations.maybeLocaleOf(context),
+      widthBasis: defaults.textWidthBasis,
+      heightBehavior: defaults.textHeightBehavior ?? DefaultTextHeightBehavior.maybeOf(context),
     );
-    return RepaintBoundary(
-      child: CustomPaint(
-        foregroundPainter: _painter,
-        child: Text(text, textAlign: widget.textAlign, style: widget.style),
+    if (_painterSettings == settings) return;
+    if (_painterSettings != null) _painter.dispose();
+    _painterSettings = settings;
+    _painter = _KaraokeHighlight(
+      settings.line.words,
+      settings.position,
+      TextPainter(
+        text: TextSpan(text: settings.line.text, style: settings.style),
+        textAlign: settings.align,
+        textDirection: settings.direction,
+        textScaler: settings.scaler,
+        locale: settings.locale,
+        textWidthBasis: settings.widthBasis,
+        textHeightBehavior: settings.heightBehavior,
       ),
     );
   }
 
   @override
+  Widget build(BuildContext context) => RepaintBoundary(
+    child: CustomPaint(
+      foregroundPainter: _painter,
+      child: Text(widget.line.text, textAlign: widget.textAlign, style: widget.style),
+    ),
+  );
+
+  @override
   void dispose() {
-    _painter?.dispose();
+    _painter.dispose();
     super.dispose();
   }
 }
@@ -452,51 +525,69 @@ class _KaraokeHighlight extends CustomPainter {
   final ValueListenable<Duration> position;
   final TextPainter text;
   double? _layoutWidth;
-  late List<List<TextBox>> _boxes;
+  late List<({int start, int end, double width, List<TextBox> boxes})> _segments;
+  late List<int> _endOrder;
+  final _completed = Path();
+  int _completedCount = 0;
 
   void _layout(double width) {
     text.layout(minWidth: width, maxWidth: width);
     // 用排版引擎给出的字形位置，保证连续高亮也能跟随自动换行。
     var start = 0;
-    _boxes = words.map((word) {
+    _segments = words.indexed.map((entry) {
+      final (index, word) = entry;
       final end = start + word.text.length;
       final boxes = text.getBoxesForSelection(
         TextSelection(baseOffset: start, extentOffset: end),
       );
       start = end;
-      return boxes;
+      final from = word.start.inMicroseconds;
+      final to = from + _highlightDuration(word, words.elementAtOrNull(index + 1)).inMicroseconds;
+      final textWidth = boxes.fold(0.0, (sum, box) => sum + box.right - box.left);
+      return (start: from, end: to, width: textWidth, boxes: boxes);
     }).toList();
+    _endOrder = List.generate(_segments.length, (index) => index)
+      ..sort((a, b) => _segments[a].end.compareTo(_segments[b].end));
+    _completed.reset();
+    _completedCount = 0;
     _layoutWidth = width;
   }
 
   @override
   void paint(Canvas canvas, Size size) {
     if (_layoutWidth != size.width) _layout(size.width);
-    final clip = Path();
-    for (final (index, word) in words.indexed) {
-      final elapsed = (position.value - word.start).inMicroseconds;
-      if (elapsed <= 0) continue;
-      final next = words.elementAtOrNull(index + 1);
-      final duration = _highlightDuration(word, next);
-      final boxes = _boxes[index];
-      final width = boxes.fold(
-        0.0,
-        (value, box) => value + box.right - box.left,
-      );
-      var remaining =
-          width * (elapsed / duration.inMicroseconds).clamp(0.0, 1.0);
-      for (final box in boxes) {
+    final time = position.value.inMicroseconds;
+    // 已唱完的字只在跨过结束时间时追加，向后拖动进度时重新计算。
+    if (_completedCount > 0 && _segments[_endOrder[_completedCount - 1]].end > time) {
+      _completed.reset();
+      _completedCount = 0;
+    }
+    while (_completedCount < _endOrder.length) {
+      final segment = _segments[_endOrder[_completedCount]];
+      if (segment.end > time) break;
+      for (final box in segment.boxes) {
+        _completed.addRect(box.toRect());
+      }
+      _completedCount++;
+    }
+    Path? clip;
+    for (final segment in _segments) {
+      if (time <= segment.start || time >= segment.end) continue;
+      var remaining = segment.width * (time - segment.start) / (segment.end - segment.start);
+      for (final box in segment.boxes) {
         if (remaining <= 0) break;
         final filled = math.min(remaining, box.right - box.left);
         final left = box.direction == TextDirection.rtl
             ? box.right - filled
             : box.left;
-        clip.addRect(Rect.fromLTRB(left, box.top, left + filled, box.bottom));
+        (clip ??= Path.from(_completed)).addRect(
+          Rect.fromLTRB(left, box.top, left + filled, box.bottom),
+        );
         remaining -= filled;
       }
     }
     canvas.save();
-    canvas.clipPath(clip);
+    canvas.clipPath(clip ?? _completed);
     text.paint(canvas, Offset.zero);
     canvas.restore();
   }

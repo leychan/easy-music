@@ -341,32 +341,28 @@ class _DiscoverPageState extends State<DiscoverPage> {
       if (songs.isEmpty)
         _sectionNotice(loading: loading, error: error, emptyText: emptyText, onRetry: onRetry)
       else
-        StreamBuilder<TrackPlayback>(
-          stream: widget.player.trackPlaybackStream,
-          initialData: widget.player.trackPlayback,
-          builder: (context, snapshot) => _DiscoverCarousel(
-            count: songs.length + (footer == null ? 0 : 1),
-            desktop: widget.desktop,
-            itemBuilder: (context, index, size) {
-              if (index == songs.length && footer != null) {
-                // 给尾项与封面相同的高度，让加载图标和重试按钮对齐封面中心。
-                return SizedBox.square(dimension: size, child: footer);
-              }
-              final song = songs[index];
-              return _DiscoverCard(
-                cover: song.coverUrl(240),
-                title: song.title,
-                size: size,
-                selected: song.id == snapshot.requireData.trackId,
-                overlay: _showFeedHearts(context)
-                    ? FavoriteButton(song: song, library: widget.library, compact: true)
-                    : null,
-                onTap: () => _playSong(song),
-              );
-            },
-            storageKey: PageStorageKey(title),
-            onScroll: privateFm ? _onFmScroll : null,
-          ),
+        _DiscoverCarousel(
+          count: songs.length + (footer == null ? 0 : 1),
+          desktop: widget.desktop,
+          itemBuilder: (context, index, size) {
+            if (index == songs.length && footer != null) {
+              // 给尾项与封面相同的高度，让加载图标和重试按钮对齐封面中心。
+              return SizedBox.square(dimension: size, child: footer);
+            }
+            final song = songs[index];
+            return _DiscoverCard(
+              cover: song.coverUrl(240),
+              title: song.title,
+              size: size,
+              playback: (player: widget.player, trackId: song.id),
+              overlay: _showFeedHearts(context)
+                  ? FavoriteButton(song: song, library: widget.library, compact: true)
+                  : null,
+              onTap: () => _playSong(song),
+            );
+          },
+          storageKey: PageStorageKey(title),
+          onScroll: privateFm ? _onFmScroll : null,
         ),
     ],
   );
@@ -690,7 +686,7 @@ class _DiscoverDepth extends InheritedWidget {
 class _DiscoverCard extends StatelessWidget {
   const _DiscoverCard({
     required this.cover, required this.title, required this.onTap,
-    required this.size, this.subtitle, this.overlay, this.selected = false,
+    required this.size, this.subtitle, this.overlay, this.playback,
   });
 
   final String cover;
@@ -699,26 +695,12 @@ class _DiscoverCard extends StatelessWidget {
   final Widget? overlay;
   final VoidCallback onTap;
   final double size;
-  final bool selected;
+  final ({Playback player, String trackId})? playback;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final caption = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          title, maxLines: 1, overflow: TextOverflow.ellipsis,
-          style: selected
-              ? theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onPrimaryContainer)
-              : theme.textTheme.bodyMedium,
-        ),
-        if (subtitle case final subtitle?)
-          Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-          ),
-      ],
-    );
+    final playing = playback;
     return SizedBox(
       width: size,
       child: InkWell(
@@ -729,7 +711,7 @@ class _DiscoverCard extends StatelessWidget {
           children: [
             Stack(
               children: [
-                RepaintBoundary(child: Cover(url: cover, size: size, radius: 12)),
+                RepaintBoundary(child: Cover.thumbnail(url: cover, size: size, radius: 12)),
                 Positioned.fill(
                   child: Builder(builder: (context) {
                     final opacity = (_DiscoverDepth.of(context) * 3).clamp(0.0, 1.0);
@@ -755,26 +737,66 @@ class _DiscoverCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 6),
-            _DiscoverFade(
-              range: 1,
-              child: selected
-                  ? GlassHighlight(
-                      radius: BorderRadius.circular(8),
-                      child: SizedBox(
-                        width: size,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                          child: caption,
-                        ),
-                      ),
-                    )
-                  : caption,
-            ),
+            if (playing == null)
+              Builder(builder: (context) => _caption(context, selected: false))
+            else
+              // 切歌时只有原曲和新曲的标题刷新，封面窗口不跟着播放状态重建。
+              StreamBuilder<bool>(
+                key: ValueKey(playing.trackId),
+                stream: playing.player.trackPlaybackStream
+                    .map((state) => state.trackId == playing.trackId).distinct(),
+                initialData: playing.player.trackPlayback.trackId == playing.trackId,
+                builder: (context, snapshot) => _caption(context, selected: snapshot.requireData),
+              ),
           ],
         ),
       ),
     );
   }
+
+  Widget _caption(BuildContext context, {required bool selected}) {
+    final opacity = _discoverOpacity(context, 1);
+    if (opacity == 0) return const SizedBox.shrink();
+    final theme = Theme.of(context);
+    final titleStyle = theme.textTheme.bodyMedium ?? DefaultTextStyle.of(context).style;
+    final color = selected ? theme.colorScheme.onPrimaryContainer
+        : titleStyle.color ?? theme.colorScheme.onSurface;
+    // 普通标题直接修改文字颜色，避免滑动时为每张卡片合成一层透明图。
+    final alpha = selected ? 1.0 : opacity;
+    final label = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(title, maxLines: 1, overflow: TextOverflow.ellipsis,
+          style: titleStyle.copyWith(color: color.withValues(alpha: color.a * alpha)),
+        ),
+        if (subtitle case final subtitle?)
+          Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant.withValues(alpha: alpha),
+            ),
+          ),
+      ],
+    );
+    if (!selected) return label;
+    return Opacity(
+      opacity: opacity,
+      child: GlassHighlight(
+        radius: BorderRadius.circular(8),
+        child: SizedBox(
+          width: size,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+            child: label,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+double _discoverOpacity(BuildContext context, double range) {
+  final progress = (1 - _DiscoverDepth.of(context) / range).clamp(0.0, 1.0);
+  return Curves.easeInOut.transform(progress);
 }
 
 class _DiscoverFade extends StatelessWidget {
@@ -785,10 +807,9 @@ class _DiscoverFade extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final progress = (1 - _DiscoverDepth.of(context) / range).clamp(0.0, 1.0);
-    if (progress == 0) return const SizedBox.shrink();
+    final opacity = _discoverOpacity(context, range);
+    if (opacity == 0) return const SizedBox.shrink();
     // 透明度在两端缓进缓出，过程中复用同一份文字或按钮。
-    final opacity = Curves.easeInOut.transform(progress);
     return Opacity(opacity: opacity, child: child);
   }
 }

@@ -608,7 +608,10 @@ void main() {
   });
 
   testWidgets('播放全部在取址期间就打开播放页，准备后跳过不可播歌曲', (tester) async {
-    final (player, library) = await mount(tester, TargetPlatform.android, [_unavailable, _first, _second]);
+    const other = Song(hash: 'A12', title: '可提前点播的歌曲', albumAudioId: 4);
+    final (player, library) = await mount(
+      tester, TargetPlatform.android, [_unavailable, _first, _second, other],
+    );
     final old = Track.online('old', 'https://example.org/old.mp3');
     await player.playTracks([old]);
     await tester.tap(button(_unavailable, '播放'));
@@ -620,18 +623,36 @@ void main() {
     expect(tester.widget<SongTile>(row(_unavailable)).selected, isFalse);
 
     final pending = Completer<SongUrl?>();
+    final tail = Completer<SongUrl?>();
     library.firstRequest = pending.future;
+    library.secondRequest = tail.future;
     await tester.tap(find.byTooltip('播放全部'));
     await finishPlayingTransition(tester);
     expect(find.byType(NowPlayingPage), findsOneWidget);
     expect(find.byTooltip('返回播放器'), findsOneWidget);
     expect(find.bySemanticsLabel('正在准备播放'), findsOneWidget);
     expect(player.tracks.value.map((track) => track.id), [old.id]);
+    expect(library.requested, contains(_second.id));
 
     pending.complete(_url);
     await tester.pumpAndSettle();
     expect(find.text(_first.title), findsOneWidget);
-    expect(player.tracks.value.map((track) => track.id), [_first.id, _second.id]);
+    expect(find.bySemanticsLabel('正在准备播放'), findsNothing);
+    expect(player.tracks.value.map((track) => track.id), [_first.id]);
+
+    await tester.tap(find.byTooltip('返回播放器'));
+    await tester.pumpAndSettle();
+    await tester.tap(button(other, '播放'));
+    await tester.pumpAndSettle();
+    expect(player.trackPlayback.trackId, other.id);
+    expect(tail.isCompleted, isFalse);
+    await tester.tap(find.byTooltip('返回播放器'));
+    await tester.pumpAndSettle();
+
+    tail.complete(_url);
+    await tester.pumpAndSettle();
+    expect(player.tracks.value.map((track) => track.id), [_first.id, other.id, _second.id]);
+    expect(find.text('有 1 首未取得播放地址，已跳过。'), findsOneWidget);
     await tester.pump(const Duration(seconds: 3));
   });
 
@@ -1310,6 +1331,7 @@ class _TestLibrary extends MusicLibrary {
   _TestLibrary(super.account, {super.store});
 
   Future<SongUrl?>? firstRequest;
+  Future<SongUrl?>? secondRequest;
   final requested = <String>[];
   List<Song> daily = const [];
   Future<List<Song>>? nextDaily;
@@ -1389,6 +1411,7 @@ class _TestLibrary extends MusicLibrary {
     requested.add(song.id);
     if (song == _unavailable) return null;
     if (song.id == _first.id && firstRequest != null) return firstRequest;
+    if (song.id == _second.id && secondRequest != null) return secondRequest;
     return _url;
   }
 }
@@ -1417,12 +1440,21 @@ class _TestPlayer extends Playback {
   Future<bool> replaceTracks(
     FutureOr<List<Track>> items, {
     MediaItem? preview,
+    bool Function()? isCurrent,
+    StreamIterator<List<Track>>? remaining,
     Future<List<Track>> Function()? loadMore,
   }) async {
     final ready = await items;
-    if (ready.isEmpty) return false;
+    if (ready.isEmpty || isCurrent?.call() == false) return false;
     _publishTracks(ready, ready.first.id);
+    if (remaining != null) unawaited(_appendRemaining(remaining));
     return true;
+  }
+
+  Future<void> _appendRemaining(StreamIterator<List<Track>> remaining) async {
+    while (await remaining.moveNext()) {
+      await addTracks(remaining.current);
+    }
   }
 
   void _publishTracks(List<Track> items, String selected) {

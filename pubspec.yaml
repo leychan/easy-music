@@ -1,7 +1,7 @@
 name: easy_music
 description: 本地和在线直链音乐播放器，支持 Linux 和 Android。
 publish_to: none
-version: 1.0.9+4040
+version: 1.0.10+4041
 
 environment:
   sdk: ^3.14.0
@@ -43,6 +43,8 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  shaders:
+    - shaders/artwork_edges.frag
   assets:
     - LICENSE
     - THIRD_PARTY_NOTICES

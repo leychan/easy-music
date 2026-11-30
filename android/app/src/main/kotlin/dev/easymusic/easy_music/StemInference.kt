@@ -114,24 +114,31 @@ private class StemSpectrum {
     }
 
     fun analyze() {
-        // 模型输入为左右声道的幅度谱，保留相位供逆变换使用。
-        for (channel in 0..1) {
-            for (frame in 0 until WINDOWS) {
-                val start = frame * HOP
-                for (i in 0 until FFT_SIZE) {
-                    real[i] = samples.get((start + i) * 2 + channel) / 32768f * window[i]
-                }
-                imaginary.fill(0f)
-                fft.transform(real, imaginary, inverse = false)
-                val position = channel * WINDOWS + frame
-                val offset = position * BINS
-                val phaseOffset = position * EXTENDED_BINS
-                for (bin in 0 until EXTENDED_BINS) {
-                    val r = real[bin]
-                    val i = imaginary[bin]
-                    phaseReal[phaseOffset + bin] = r
-                    phaseImaginary[phaseOffset + bin] = i
-                    if (bin < BINS) magnitudes.put(offset + bin, sqrt(r * r + i * i))
+        for (frame in 0 until WINDOWS) {
+            val start = frame * HOP
+            for (i in 0 until FFT_SIZE) {
+                // 两个实数声道共用一次复数 FFT，实部存左声道，虚部存右声道。
+                real[i] = samples.get((start + i) * 2) / 32768f * window[i]
+                imaginary[i] = samples.get((start + i) * 2 + 1) / 32768f * window[i]
+            }
+            fft.transform(real, imaginary, inverse = false)
+            val leftPhase = frame * EXTENDED_BINS
+            val rightPhase = (WINDOWS + frame) * EXTENDED_BINS
+            for (bin in 0 until EXTENDED_BINS) {
+                // 利用实数频谱的共轭对称，从正负频点拆开两个声道。
+                val mirror = (FFT_SIZE - bin) % FFT_SIZE
+                val leftReal = (real[bin] + real[mirror]) * 0.5f
+                val leftImaginary = (imaginary[bin] - imaginary[mirror]) * 0.5f
+                val rightReal = (imaginary[bin] + imaginary[mirror]) * 0.5f
+                val rightImaginary = (real[mirror] - real[bin]) * 0.5f
+                phaseReal[leftPhase + bin] = leftReal
+                phaseImaginary[leftPhase + bin] = leftImaginary
+                phaseReal[rightPhase + bin] = rightReal
+                phaseImaginary[rightPhase + bin] = rightImaginary
+                if (bin < BINS) {
+                    magnitudes.put(frame * BINS + bin, sqrt(leftReal * leftReal + leftImaginary * leftImaginary))
+                    magnitudes.put((WINDOWS + frame) * BINS + bin,
+                        sqrt(rightReal * rightReal + rightImaginary * rightImaginary))
                 }
             }
         }
@@ -139,37 +146,52 @@ private class StemSpectrum {
 
     fun synthesize(count: Int, written: Int, firstChunk: Boolean, wave: StemWaveWriter) {
         val coreEnd = CHUNK_PADDING + count
-        for (channel in 0..1) {
-            val voice = separated[channel]
-            voice.fill(0f, CHUNK_PADDING, coreEnd)
-            var sibilance = 0f
-            for (frame in 0 until WINDOWS) {
-                val start = frame * HOP
-                if (start + FFT_SIZE <= CHUNK_PADDING) continue
-                if (start >= coreEnd) break
-                real.fill(0f)
-                imaginary.fill(0f)
+        separated.forEach { it.fill(0f, CHUNK_PADDING, coreEnd) }
+        val sibilance = FloatArray(2)
+        for (frame in 0 until WINDOWS) {
+            val start = frame * HOP
+            if (start + FFT_SIZE <= CHUNK_PADDING) continue
+            if (start >= coreEnd) break
+            real.fill(0f)
+            imaginary.fill(0f)
+            for (channel in 0..1) {
                 val position = channel * WINDOWS + frame
                 val offset = position * BINS
                 val phaseOffset = position * EXTENDED_BINS
                 val confidence = sibilanceConfidence(offset)
-                sibilance += (confidence - sibilance) * if (confidence > sibilance) 0.8f else 0.55f
+                val prior = sibilance[channel]
+                val smoothed = prior + (confidence - prior) * if (confidence > prior) 0.8f else 0.55f
+                sibilance[channel] = smoothed
                 for (bin in 0 until EXTENDED_BINS) {
                     val baseMask = if (bin < BINS) vocalMask(offset + bin) else 0f
-                    val ratio = stemSibilanceMask(baseMask, bin, sibilance)
+                    val ratio = stemSibilanceMask(baseMask, bin, smoothed)
                     val r = phaseReal[phaseOffset + bin] * ratio
                     val i = phaseImaginary[phaseOffset + bin] * ratio
-                    real[bin] = r
-                    imaginary[bin] = i
-                    if (bin > 0) {
-                        real[FFT_SIZE - bin] = r
-                        imaginary[FFT_SIZE - bin] = -i
+                    val mirror = (FFT_SIZE - bin) % FFT_SIZE
+                    if (channel == 0) {
+                        real[bin] = r
+                        imaginary[bin] = i
+                        if (bin > 0) {
+                            real[mirror] = r
+                            imaginary[mirror] = -i
+                        }
+                    } else {
+                        // 左声道谱 + i × 右声道谱，逆变换后实部和虚部各还原一路。
+                        real[bin] -= i
+                        imaginary[bin] += r
+                        if (bin > 0) {
+                            real[mirror] += i
+                            imaginary[mirror] += r
+                        }
                     }
                 }
-                fft.transform(real, imaginary, inverse = true)
-                val first = maxOf(CHUNK_PADDING - start, 0)
-                val last = minOf(FFT_SIZE, coreEnd - start)
-                for (i in first until last) voice[start + i] += real[i] * window[i]
+            }
+            fft.transform(real, imaginary, inverse = true)
+            val first = maxOf(CHUNK_PADDING - start, 0)
+            val last = minOf(FFT_SIZE, coreEnd - start)
+            for (i in first until last) {
+                separated[0][start + i] += real[i] * window[i]
+                separated[1][start + i] += imaginary[i] * window[i]
             }
         }
         // 只保留带有完整上下文的中段。周期 Hann 窗和 75% 重叠的平方窗恒定为 1.5。
@@ -265,7 +287,11 @@ private class StemFft {
             size *= 2
         }
         if (inverse) {
-            for (i in 0 until FFT_SIZE) real[i] /= FFT_SIZE.toFloat()
+            val scale = 1f / FFT_SIZE
+            for (i in 0 until FFT_SIZE) {
+                real[i] *= scale
+                imaginary[i] *= scale
+            }
         }
     }
 }

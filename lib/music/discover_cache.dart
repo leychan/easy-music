@@ -8,46 +8,56 @@ class DiscoverCache {
   DiscoverCache(this._store);
 
   final SessionStore? _store;
-  final _memory = <String, String>{};
+  final _songs = <String, List<Song>>{};
+  final _playlists = <String, List<Playlist>>{};
 
-  List<Song>? readFm(int? userid) => _read('fm', userid, _decodeSong);
-  List<Song>? readDaily(int? userid) => _read('daily', userid, _decodeSong);
+  List<Song>? readFm(int? userid) => _read(_songs, 'fm', userid, _decodeSong);
+  List<Song>? readDaily(int? userid) => _read(_songs, 'daily', userid, _decodeSong);
   List<Playlist>? readPlaylists(int? userid) =>
-      _read('playlists', userid, Playlist.fromJson);
+      _read(_playlists, 'playlists', userid, Playlist.fromJson);
 
   void saveFm(int userid, List<Song> songs) =>
-      _save('fm', userid, songs.map(_encodeSong));
+      _save(_songs, 'fm', userid, songs, _encodeSong);
   void saveDaily(int? userid, List<Song> songs) =>
-      _save('daily', userid, songs.map(_encodeSong));
+      _save(_songs, 'daily', userid, songs, _encodeSong);
   void savePlaylists(int? userid, List<Playlist> lists) =>
-      _save('playlists', userid, lists.map(_encodePlaylist));
+      _save(_playlists, 'playlists', userid, lists, _encodePlaylist);
 
   String _key(String section, int? userid) =>
       'discover.v1.$section.${userid ?? 'guest'}';
 
   List<T>? _read<T>(
+    Map<String, List<T>> memory,
     String section,
     int? userid,
     T Function(Map<String, dynamic>) decode,
   ) {
     final key = _key(section, userid);
+    if (memory[key] case final cached?) return cached;
     try {
-      final encoded = _memory[key] ?? _store?.readPreference(key);
+      final encoded = _store?.readPreference(key);
       if (encoded == null) return null;
       final rows = jsonDecode(encoded) as List<dynamic>;
-      return [for (final row in rows) decode(row as Map<String, dynamic>)];
+      return memory[key] = List.unmodifiable(
+        rows.map((row) => decode(row as Map<String, dynamic>)),
+      );
     } catch (_) {
       // 损坏或不可读的缓存等同于首次加载。
       return null;
     }
   }
 
-  void _save(String section, int? userid, Iterable<Map<String, Object?>> rows) {
+  void _save<T>(
+    Map<String, List<T>> memory,
+    String section,
+    int? userid,
+    List<T> values,
+    Map<String, Object?> Function(T) encode,
+  ) {
     final key = _key(section, userid);
-    final encoded = jsonEncode(rows.toList());
-    _memory[key] = encoded;
+    memory[key] = List.unmodifiable(values);
     try {
-      _store?.savePreference(key, encoded);
+      _store?.savePreference(key, jsonEncode(values.map(encode).toList()));
     } catch (_) {
       // 磁盘不可写时仍可展示刚取得的数据，并保留本次运行的缓存。
     }
@@ -77,7 +87,7 @@ class DiscoverCache {
     albumId: row['albumId'] as int,
     albumName: row['albumName'] as String,
     albumImage: row['albumImage'] as String,
-    singers: (row['singers'] as List<dynamic>).cast<String>(),
+    singers: List.unmodifiable((row['singers'] as List<dynamic>).cast<String>()),
     duration: Duration(microseconds: row['durationUs'] as int),
     hash320: row['hash320'] as String,
     hashFlac: row['hashFlac'] as String,
