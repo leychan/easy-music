@@ -11,12 +11,22 @@ class Cover extends StatelessWidget {
     this.size,
     this.radius = 8,
     this.icon = Icons.music_note_rounded,
-  });
+  }) : _isThumbnail = false;
+
+  /// 固定大小的列表封面按屏幕实际像素宽度解码。
+  const Cover.thumbnail({
+    super.key,
+    required this.url,
+    required double this.size,
+    this.radius = 8,
+    this.icon = Icons.music_note_rounded,
+  }) : _isThumbnail = true;
 
   final String url;
   final double? size;
   final double radius;
   final IconData icon;
+  final bool _isThumbnail;
 
   @override
   Widget build(BuildContext context) {
@@ -42,6 +52,9 @@ class Cover extends StatelessWidget {
             : Image.network(
                 image,
                 fit: BoxFit.cover,
+                cacheWidth: _isThumbnail
+                    ? (size! * MediaQuery.devicePixelRatioOf(context)).ceil()
+                    : null,
                 errorBuilder: (_, _, _) => placeholder,
                 // 列表滚动时避免图片淡入造成闪烁。
                 frameBuilder: (context, child, frame, synchronous) =>

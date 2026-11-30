@@ -857,7 +857,7 @@ class _QueuePanelState extends State<_QueuePanel> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scroll.hasClients) return;
       final player = widget.player;
-      final index = player.uiState.queueIndex;
+      final index = player.playbackState.value.queueIndex;
       if (index == null || index < 0 || index >= player.tracks.value.length) return;
       final rowHeight = _prototypeKey.currentContext?.size?.height;
       if (rowHeight == null) return;
@@ -882,11 +882,11 @@ class _QueuePanelState extends State<_QueuePanel> {
     final theme = Theme.of(context);
     return ValueListenableBuilder(
       valueListenable: player.tracks,
-      builder: (context, tracks, _) => StreamBuilder<PlaybackUiState>(
-        stream: player.uiStateStream,
-        initialData: player.uiState,
+      builder: (context, tracks, _) => StreamBuilder<int?>(
+        stream: player.queueIndexStream,
+        initialData: player.playbackState.value.queueIndex,
         builder: (context, snapshot) {
-          final current = snapshot.data?.queueIndex;
+          final current = snapshot.data;
           if (tracks.isEmpty) {
             return Padding(
               padding: pageScrollPadding(context, EdgeInsets.zero),
@@ -948,7 +948,7 @@ class _QueuePanelState extends State<_QueuePanel> {
                           selectedTileColor: Colors.transparent,
                           shape: RoundedRectangleBorder(borderRadius: radius),
                           contentPadding: _tilePadding,
-                          leading: Cover(
+                          leading: Cover.thumbnail(
                             url: track.artUri?.toString() ?? '',
                             size: 44,
                             radius: 8,

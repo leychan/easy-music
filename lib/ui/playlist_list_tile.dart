@@ -20,7 +20,7 @@ class PlaylistListTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ListTile(
-    leading: Cover(
+    leading: Cover.thumbnail(
       url: playlist.cover,
       size: 52,
       radius: 8,

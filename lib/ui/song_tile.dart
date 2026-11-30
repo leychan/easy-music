@@ -103,7 +103,7 @@ class SongTile extends StatelessWidget {
     child: Stack(
       alignment: Alignment.center,
       children: [
-        Cover(url: song.coverUrl(150), size: 44, radius: 8),
+        Cover.thumbnail(url: song.coverUrl(150), size: 44, radius: 8),
         if (selected && onPause != null)
           Container(
             width: 44,

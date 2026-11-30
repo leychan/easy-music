@@ -84,7 +84,7 @@ class _HistoryPageState extends State<HistoryPage> {
                     : (track.isLocal ? '本地文件' : '在线音乐');
                 return ListTile(
                   key: ValueKey(track.id),
-                  leading: Cover(url: track.artUri?.toString() ?? '', size: 44),
+                  leading: Cover.thumbnail(url: track.artUri?.toString() ?? '', size: 44),
                   title: Text(
                     track.title,
                     maxLines: 1,

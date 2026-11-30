@@ -160,6 +160,9 @@ class Playback extends BaseAudioHandler {
   // 进度条单独监听位置，播放页和按钮只在它们依赖的状态改变时更新。
   late final Stream<PlaybackUiState> uiStateStream = playbackState.map(_uiState).distinct();
 
+  // 队列只需要更新当前行的高亮，暂停、缓冲和播放模式变化不刷新列表。
+  late final Stream<int?> queueIndexStream = playbackState.map((state) => state.queueIndex).distinct();
+
   PlaybackUiState _uiState(PlaybackState state) => (
     queueIndex: state.queueIndex,
     playing: state.playing,

@@ -570,7 +570,7 @@ class _SearchPageState extends State<SearchPage> {
     );
     if (song == null || type == SearchType.lyric) {
       return ListTile(
-        leading: Cover(url: hit.cover.replaceAll('{size}', '150'), size: 44),
+        leading: Cover.thumbnail(url: hit.cover.replaceAll('{size}', '150'), size: 44),
         title: Text(hit.title, maxLines: 1, overflow: TextOverflow.ellipsis),
         subtitle: Text(
           hit.description.isNotEmpty && type == SearchType.lyric

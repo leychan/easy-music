@@ -30,9 +30,11 @@ import 'package:easy_music/ui/lyrics_display.dart';
 import 'package:easy_music/ui/mini_player_bar.dart';
 import 'package:easy_music/ui/my_page.dart';
 import 'package:easy_music/ui/now_playing.dart';
+import 'package:easy_music/ui/playlist_list_tile.dart';
 import 'package:easy_music/ui/player_controls.dart';
 import 'package:easy_music/ui/player_page.dart';
 import 'package:easy_music/ui/search_page.dart';
+import 'package:easy_music/ui/song_tile.dart';
 import 'package:easy_music/ui/workspace_page.dart';
 import 'package:flutter/rendering.dart' show OffsetLayer, RenderParagraph;
 import 'package:flutter/services.dart';
@@ -59,7 +61,48 @@ void main() {
     ),
   );
 
+  String? networkImageUrl(Image image) {
+    final provider = image.image;
+    final source = provider is ResizeImage ? provider.imageProvider : provider;
+    return source is NetworkImage ? source.url : null;
+  }
+
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
+
+  testWidgets('歌曲和歌单列表封面按屏幕像素解码', (tester) async {
+    const detailCover = Key('detail-cover');
+    await tester.pumpWidget(MaterialApp(
+      home: MediaQuery(
+        data: const MediaQueryData(devicePixelRatio: 3),
+        child: Material(
+          child: Column(
+            children: [
+              const SongTile(song: Song(hash: 'TEST', title: '歌曲', albumImage: cover)),
+              PlaylistListTile(
+                playlist: const Playlist(globalCollectionId: 'test', name: '歌单', listId: 1, cover: cover),
+                onTap: () {},
+              ),
+              const Cover(key: detailCover, url: cover, size: 176),
+            ],
+          ),
+        ),
+      ),
+    ));
+
+    ImageProvider providerFor(Finder parent) => tester.widget<Image>(
+      find.descendant(of: parent, matching: find.byType(Image)),
+    ).image;
+
+    expect(
+      providerFor(find.byType(SongTile)),
+      isA<ResizeImage>().having((image) => image.width, 'width', 132),
+    );
+    expect(
+      providerFor(find.byType(PlaylistListTile)),
+      isA<ResizeImage>().having((image) => image.width, 'width', 156),
+    );
+    expect(providerFor(find.byKey(detailCover)), isA<NetworkImage>());
+  });
 
   testWidgets('首次启动跟随系统，手动选择可覆盖系统配色', (tester) async {
     final store = SessionStore(':memory:');
@@ -292,6 +335,20 @@ void main() {
     await tester.tap(tab);
     await tester.pumpAndSettle();
     expectVisible(199);
+    expect(tester.getRect(list).bottom, greaterThan(tester.getRect(find.byType(NavigationBar)).bottom));
+    expect(tester.getRect(queueTile(199)).bottom, lessThan(tester.getTopLeft(find.byType(MiniPlayerBar)).dy));
+
+    final scrollable = find.descendant(of: list, matching: find.byType(Scrollable));
+    final position = tester.state<ScrollableState>(scrollable).position;
+    final end = position.pixels;
+    await tester.drag(list, const Offset(0, 160));
+    await tester.pumpAndSettle();
+    expect(position.pixels, lessThan(end));
+
+    final listBefore = tester.widget(list);
+    player.playbackState.add(PlaybackState(queueIndex: 199, repeatMode: AudioServiceRepeatMode.all));
+    await tester.pumpAndSettle();
+    expect(tester.widget(list), same(listBefore));
 
     // 自动切歌不能打断用户浏览队列，重新点击标签才重新定位。
     player.playbackState.add(PlaybackState(queueIndex: 50));
@@ -404,8 +461,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('搜索命中的歌曲'), findsOneWidget);
     expect(find.byWidgetPredicate((widget) => widget is Image &&
-        widget.image is NetworkImage &&
-        (widget.image as NetworkImage).url == cover.replaceAll('{size}', '150')),
+        networkImageUrl(widget) == cover.replaceAll('{size}', '150')),
       findsOneWidget,
     );
     expect(
@@ -575,8 +631,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('缺图的列表歌曲'), findsOneWidget);
     expect(find.byWidgetPredicate((widget) => widget is Image &&
-        widget.image is NetworkImage &&
-        (widget.image as NetworkImage).url == cover.replaceAll('{size}', '150')),
+        networkImageUrl(widget) == cover.replaceAll('{size}', '150')),
       findsOneWidget,
     );
   });
@@ -623,7 +678,7 @@ void main() {
     void expectCover(int id) {
       final row = find.ancestor(of: find.text('歌曲 $id'), matching: find.byType(ListTile));
       final image = find.descendant(of: row, matching: find.byType(Image));
-      expect((tester.widget<Image>(image).image as NetworkImage).url, 'https://example.org/150/$id.jpg');
+      expect(networkImageUrl(tester.widget<Image>(image)), 'https://example.org/150/$id.jpg');
     }
 
     expectCover(1);

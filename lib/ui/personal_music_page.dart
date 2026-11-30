@@ -222,7 +222,7 @@ class _PersonalMusicPageState extends State<PersonalMusicPage> {
                       ListTile(
                         title: Text(item.title),
                         subtitle: Text(item.subtitle),
-                        leading: Cover(
+                        leading: Cover.thumbnail(
                           url: item.cover.replaceAll('{size}', '150'),
                           size: 44,
                         ),
