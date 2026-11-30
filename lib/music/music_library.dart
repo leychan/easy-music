@@ -800,8 +800,12 @@ class MusicLibrary extends ChangeNotifier {
         albumId: track.albumId,
       );
     }
-    // 恢复旧队列时按哈希匹配同一个版本，再补齐专辑音频编号。
-    final matches = await search(track.title);
+    return findSongByHash(title: track.title, hash: hash);
+  }
+
+  /// 旧队列可能缺少专辑音频编号，按哈希找回同一个歌曲版本。
+  Future<Song?> findSongByHash({required String title, required String hash}) async {
+    final matches = await search(title);
     return matches.where(
       (item) => item.playable && item.hash.toUpperCase() == hash.toUpperCase(),
     ).firstOrNull;

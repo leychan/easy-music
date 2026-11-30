@@ -5,9 +5,9 @@ import '../music/music_library.dart';
 import '../music/song.dart';
 import '../player/playback.dart';
 import 'app_dialog.dart';
-import 'external_actions.dart';
 import 'diffuse_menu.dart';
 import 'music_toast.dart';
+import 'share_actions.dart';
 
 Future<bool> showPlaylistEditor(
   BuildContext context,
@@ -95,23 +95,6 @@ class _PlaylistEditorState extends State<_PlaylistEditor> {
   );
 }
 
-Future<void> sharePlaylist(BuildContext context, Playlist playlist) async {
-  final id = playlist.trackCollectionId;
-  final link = Uri.https('www.kugou.com', '/yy/special/single/$id.html');
-  await _share(musicNoticeFor(context), '${playlist.name}\n$link');
-}
-
-bool canSharePlaylist(Playlist playlist) =>
-    RegExp(r'^[a-zA-Z0-9_]+$').hasMatch(playlist.trackCollectionId);
-
-Future<void> _share(void Function(String) notify, String text) async {
-  try {
-    if (await shareText(text)) notify('已复制分享链接。');
-  } catch (_) {
-    notify('无法分享，请稍后重试。');
-  }
-}
-
 enum _SongAction { details, queue, favorite, unfavorite, add, remove, share }
 
 class SongMenu extends StatelessWidget {
@@ -177,11 +160,7 @@ class SongMenu extends StatelessWidget {
           notify('已从歌单移除。');
           if (context.mounted) onChanged?.call();
         case _SongAction.share:
-          final link = Uri.https(
-            'www.kugou.com',
-            '/song/',
-          ).replace(fragment: 'hash=${song.hash}&album_id=${song.albumId}');
-          await _share(notify, '${song.title} · ${song.artist}\n$link');
+          await shareSong(context, song, library);
       }
     } on KugouFailure catch (error) {
       notify(error.message);

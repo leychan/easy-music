@@ -483,7 +483,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     if (_selectingQueueTrack) return;
     _selectingQueueTrack = true;
     try {
-      await runPlayerAction(context, () => playSongFromList(
+      await runPlayerAction(context, () => playFromList(
         context,
         trackId: track.id,
         title: track.title,

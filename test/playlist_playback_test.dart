@@ -42,8 +42,9 @@ void main() {
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
 
   Future<(_TestPlayer, _TestLibrary)> mount(
-    WidgetTester tester, TargetPlatform platform, List<Song> songs,
-  ) async {
+    WidgetTester tester, TargetPlatform platform, List<Song> songs, {
+    Playlist playlist = const Playlist(globalCollectionId: 'test', name: '测试歌单', listId: 1),
+  }) async {
     final store = SessionStore(':memory:');
     final account = Account();
     final player = _TestPlayer(store);
@@ -55,7 +56,7 @@ void main() {
       theme: ThemeData(platform: platform),
       home: SongListPage(
         title: '测试歌单', player: player, library: library,
-        playlist: const Playlist(globalCollectionId: 'test', name: '测试歌单', listId: 1),
+        playlist: playlist,
         loader: () async => songs,
       ),
     ));
@@ -82,6 +83,90 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
   }
 
+  testWidgets('收藏的云歌单分享原歌单的概念版页面', (tester) async {
+    const playlist = Playlist(
+      globalCollectionId: 'collection_3_123_4_0',
+      originalCollectionId: 'collection_3_456_8_0',
+      name: '收藏的歌单',
+      listId: 4,
+    );
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    String? copied;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    await mount(tester, TargetPlatform.linux, [_first], playlist: playlist);
+
+    await tester.tap(find.byTooltip('分享歌单'));
+    await tester.pumpAndSettle();
+    expect(copied, '收藏的歌单\nhttps://activity.kugou.com/share/v-a00a45b0/index.html'
+        '?global_specialid=collection_3_456_8_0&cType=0');
+    await tester.pump(const Duration(seconds: 3));
+  }, skip: Platform.isAndroid);
+
+  testWidgets('播放页只提供酷狗歌曲的分享入口', (tester) async {
+    final store = SessionStore(':memory:');
+    final account = Account();
+    final library = _TestLibrary(account);
+    final player = _TestPlayer(store);
+    addTearDown(store.close);
+    addTearDown(account.dispose);
+    addTearDown(library.dispose);
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final copied = <String>[];
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied.add((call.arguments as Map)['text'] as String);
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+
+    final source = Uri.parse('https://example.org/audio.mp3?token=private');
+    await player.playTracks([
+      Track(id: _first.id, title: _first.title, artist: '歌手', source: source,
+          albumId: 42, albumAudioId: _first.albumAudioId),
+    ]);
+    await tester.pumpWidget(MaterialApp(
+      theme: ThemeData(platform: TargetPlatform.linux),
+      home: NowPlayingPage(player: player, library: library),
+    ));
+    await tester.pumpAndSettle();
+
+    final share = find.byTooltip('分享歌曲');
+    await tester.tap(share);
+    await tester.pumpAndSettle();
+    expect(copied.single, '${_first.title} · 歌手\n'
+        'https://activity.kugou.com/share/v-98650b10/index.html?hash=ABC&album_id=42&album_audio_id=1');
+    expect(find.text('已复制分享链接。'), findsOneWidget);
+
+    library.songSearchResults = [
+      Song(hash: 'OTHER', title: _second.title, albumAudioId: 99),
+      _second,
+    ];
+    await player.playTracks([Track(id: _second.id, title: _second.title, source: source)]);
+    await tester.pumpAndSettle();
+    await tester.tap(share);
+    await tester.pumpAndSettle();
+    expect(copied.last, '${_second.title} · 未知歌手\n'
+        'https://activity.kugou.com/share/v-98650b10/index.html?hash=DEF&album_id=0&album_audio_id=2');
+
+    for (final track in [
+      Track.online('direct', _url.url),
+      Track(id: 'local', title: '本地歌曲', source: Uri.file('/music/song.mp3')),
+      Track(id: 'cloud:1:ABC', title: '云盘歌曲', source: source),
+    ]) {
+      await player.playTracks([track]);
+      await tester.pumpAndSettle();
+      expect(share, findsNothing);
+    }
+    await tester.pump(const Duration(seconds: 3));
+  }, skip: Platform.isAndroid);
+
   testWidgets('有缓存直接调音，分轨开关和实验耳返设置分别生效', (tester) async {
     tester.view
       ..physicalSize = const Size(320, 560)
@@ -103,7 +188,6 @@ void main() {
     final player = _StemTestPlayer(store, audioCache: cache);
     final library = _TestLibrary(account);
     addTearDown(library.dispose);
-    addTearDown(player.stemMixer.dispose);
     const stems = MethodChannel('dev.easymusic.easy_music/stems');
     const events = MethodChannel('dev.easymusic.easy_music/stem_events');
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -124,6 +208,8 @@ void main() {
       messenger.setMockMethodCallHandler(events, null);
       messenger.setMockMethodCallHandler(stems, null);
     });
+    // 先释放混音器，让事件流在移除模拟通道前完成取消订阅。
+    addTearDown(player.stemMixer.dispose);
 
     await player.playTracks([Track.online('online', _url.url)]);
     await tester.pumpWidget(MaterialApp(
@@ -521,9 +607,10 @@ void main() {
     expect(player.tracks.value.map((track) => track.id), [queued.id, _first.id]);
   });
 
-  testWidgets('取不到地址在播放页提示，播放全部从可播歌曲打开 Android 播放页', (tester) async {
-    final (player, _) = await mount(tester, TargetPlatform.android, [_unavailable, _second]);
-    await player.playTracks([Track.online('old', 'https://example.org/old.mp3')]);
+  testWidgets('播放全部在取址期间就打开播放页，准备后跳过不可播歌曲', (tester) async {
+    final (player, library) = await mount(tester, TargetPlatform.android, [_unavailable, _first, _second]);
+    final old = Track.online('old', 'https://example.org/old.mp3');
+    await player.playTracks([old]);
     await tester.tap(button(_unavailable, '播放'));
     await tester.pumpAndSettle();
     expect(find.byType(NowPlayingPage), findsOneWidget);
@@ -532,12 +619,20 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<SongTile>(row(_unavailable)).selected, isFalse);
 
+    final pending = Completer<SongUrl?>();
+    library.firstRequest = pending.future;
     await tester.tap(find.byTooltip('播放全部'));
     await finishPlayingTransition(tester);
     expect(find.byType(NowPlayingPage), findsOneWidget);
     expect(find.byTooltip('返回播放器'), findsOneWidget);
-    expect(find.text(_second.title), findsOneWidget);
-    expect(player.tracks.value.map((track) => track.id), [_second.id]);
+    expect(find.bySemanticsLabel('正在准备播放'), findsOneWidget);
+    expect(player.tracks.value.map((track) => track.id), [old.id]);
+
+    pending.complete(_url);
+    await tester.pumpAndSettle();
+    expect(find.text(_first.title), findsOneWidget);
+    expect(player.tracks.value.map((track) => track.id), [_first.id, _second.id]);
+    await tester.pump(const Duration(seconds: 3));
   });
 
   testWidgets('点击发现页横向歌曲时取址未完成也会打开播放页', (tester) async {
@@ -706,6 +801,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('全部播放'));
     await tester.pumpAndSettle();
+    expect(find.byType(NowPlayingPage), findsOneWidget);
     expect(player.tracks.value.map((track) => track.id), songs.map((song) => song.id));
     expect(player.playbackState.value.queueIndex, 0);
   });
@@ -851,6 +947,9 @@ void main() {
     final firstPageSongs = [_first, _second, extra, fifth, sixth, lyric];
     expect(player.tracks.value.map((track) => track.id), firstPageSongs.map((song) => song.id));
     expect(player.playbackState.value.queueIndex, 0);
+    expect(find.byType(NowPlayingPage), findsOneWidget);
+    await tester.tap(find.byTooltip('返回播放器'));
+    await tester.pumpAndSettle();
 
     await tester.scrollUntilVisible(find.text(fifth.title), 60, scrollable: scrollable);
     expect(find.text(sixth.title), findsNothing);
@@ -872,6 +971,9 @@ void main() {
     await tester.tap(playAll);
     await tester.pumpAndSettle();
     expect(player.tracks.value.map((track) => track.id), [...firstPageSongs, later].map((song) => song.id));
+    expect(find.byType(NowPlayingPage), findsOneWidget);
+    await tester.tap(find.byTooltip('返回播放器'));
+    await tester.pumpAndSettle();
 
     expect(find.text(_first.title), findsOneWidget);
     final beforeCategory = library.searched.length;
@@ -1115,8 +1217,15 @@ void main() {
     expect(barText(first.artist), findsOneWidget);
     expect(barCover(), first.coverUrl(480));
     expect(spinner, findsOneWidget);
+    await finishPlayingTransition(tester);
+    expect(find.byType(NowPlayingPage), findsOneWidget);
+    expect(find.bySemanticsLabel('正在准备播放'), findsOneWidget);
 
     pending.complete(null);
+    await tester.pumpAndSettle();
+    expect(find.text(old.title), findsOneWidget);
+    expect(find.text('酷狗暂未返回可播放的地址，请稍后重试。'), findsOneWidget);
+    await tester.tap(find.byTooltip('返回播放器'));
     await tester.pumpAndSettle();
     expect(spinner, findsNothing);
     expect(barText(old.title), findsOneWidget);
@@ -1217,6 +1326,11 @@ class _TestLibrary extends MusicLibrary {
   String? lastArtistId;
   final requestedArtistPages = <int>[];
   FutureOr<CatalogSearchResult<List<Song>>> Function(int page)? loadArtistPage;
+  List<Song>? songSearchResults;
+
+  @override
+  Future<List<Song>> search(String keyword, {int page = 1}) async =>
+      songSearchResults ?? super.search(keyword, page: page);
 
   @override
   Future<CatalogSearchResult<List<Song>>> artistTracksPage(String id, {required int page}) async {

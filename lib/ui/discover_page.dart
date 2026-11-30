@@ -14,12 +14,12 @@ import 'catalog_pages.dart';
 import 'cover.dart';
 import 'favorite_button.dart';
 import 'glass_surface.dart';
-import 'music_toast.dart';
 import 'now_playing.dart';
 import 'player_controls.dart' show runPlayerAction;
 import 'search_page.dart';
 import 'playlist_actions.dart';
 import 'playlist_list_tile.dart';
+import 'share_actions.dart';
 import 'song_tile.dart';
 import 'workspace_page.dart';
 
@@ -58,7 +58,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
   bool _startedRecommendations = false;
   bool _loadingFm = false;
   bool _loadingPlaylists = false;
-  bool _openingSong = false;
+  bool _openingPlayback = false;
   int _loadAttempt = 0;
 
   @override
@@ -251,10 +251,10 @@ class _DiscoverPageState extends State<DiscoverPage> {
   }
 
   Future<void> _playSong(Song song) async {
-    if (_openingSong) return;
-    _openingSong = true;
+    if (_openingPlayback) return;
+    _openingPlayback = true;
     try {
-      await playSongFromList(
+      await playFromList(
         context,
         trackId: song.id,
         title: song.title,
@@ -263,15 +263,24 @@ class _DiscoverPageState extends State<DiscoverPage> {
         play: () => widget.library.playSong(song, widget.player, resumeCurrent: true),
       );
     } finally {
-      _openingSong = false;
+      _openingPlayback = false;
     }
   }
 
-  Future<void> _playAll(List<Song> songs, {required bool privateFm}) async {
-    final outcome = await widget.library.playAll(songs, widget.player, privateFm: privateFm);
-    if (!mounted) return;
-    final notice = outcome.notice;
-    if (notice != null) showMusicNotice(context, notice);
+  Future<void> _playAll(List<Song> songs, {required String title, required bool privateFm}) async {
+    if (_openingPlayback) return;
+    _openingPlayback = true;
+    try {
+      await playFromList(
+        context,
+        title: title,
+        player: widget.player,
+        library: widget.library,
+        play: () => widget.library.playAll(songs, widget.player, privateFm: privateFm),
+      );
+    } finally {
+      _openingPlayback = false;
+    }
   }
 
   bool _showFeedHearts(BuildContext context) => switch (Theme.of(context).platform) {
@@ -326,7 +335,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
         title: title,
         onPlayAll: songs.isEmpty
             ? null
-            : () => _playAll(songs, privateFm: privateFm),
+            : () => _playAll(songs, title: title, privateFm: privateFm),
         onViewAll: songs.isEmpty ? null : () => _openFeed(title, songs, privateFm: privateFm),
       ),
       if (songs.isEmpty)
@@ -1023,7 +1032,7 @@ class _SongListPageState extends State<SongListPage> {
     final resume = widget.player.canResumeTrack(song.id);
     setState(() => _pendingSongId = song.id);
     try {
-      await playSongFromList(
+      await playFromList(
         context,
         trackId: song.id,
         title: song.title,
@@ -1044,29 +1053,21 @@ class _SongListPageState extends State<SongListPage> {
   }
 
   Future<void> _playAll() async {
-    if (_playbackBusy) return;
+    if (_playbackBusy || _songs.isEmpty) return;
+    final songs = _songs;
     setState(() => _playingAll = true);
-    PlaybackOutcome outcome;
     try {
-      outcome = await widget.library.playAll(_songs, widget.player, privateFm: widget.privateFm);
-    } on Exception {
-      outcome = const PlaybackOutcome.failed('无法完成播放操作，请重试。');
+      await playFromList(
+        context,
+        title: widget.title,
+        player: widget.player,
+        library: widget.library,
+        onOpenPlayer: widget.onOpenPlayer,
+        play: () => widget.library.playAll(songs, widget.player, privateFm: widget.privateFm),
+      );
     } finally {
       if (mounted) setState(() => _playingAll = false);
     }
-    if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
-    final notice = outcome.notice;
-    if (notice != null) showMusicNotice(context, notice);
-    if (outcome.ok) await _openNowPlaying();
-  }
-
-  Future<void> _openNowPlaying() async {
-    if (ModalRoute.of(context)?.isCurrent == false) return;
-    if (widget.onOpenPlayer case final open?) {
-      open();
-      return;
-    }
-    await showNowPlaying(context, player: widget.player, library: widget.library);
   }
 
   @override

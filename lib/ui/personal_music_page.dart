@@ -90,7 +90,7 @@ class _PersonalMusicPageState extends State<PersonalMusicPage> {
     if (_pendingSongId != null) return;
     setState(() => _pendingSongId = trackId);
     try {
-      await playSongFromList(
+      await playFromList(
         context,
         trackId: trackId,
         title: item is CloudTrack ? item.song.title : (item as Song).title,

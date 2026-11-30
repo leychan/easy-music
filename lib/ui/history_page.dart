@@ -25,7 +25,7 @@ class _HistoryPageState extends State<HistoryPage> {
     if (_pendingId != null) return;
     setState(() => _pendingId = track.id);
     try {
-      await playSongFromList(
+      await playFromList(
         context,
         trackId: track.id,
         title: track.title,

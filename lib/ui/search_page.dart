@@ -11,7 +11,6 @@ import '../player/playback.dart';
 import 'cover.dart';
 import 'favorite_button.dart';
 import 'catalog_pages.dart';
-import 'music_toast.dart';
 import 'now_playing.dart';
 import 'playlist_actions.dart';
 import 'player_controls.dart' show runPlayerAction;
@@ -336,7 +335,7 @@ class _SearchPageState extends State<SearchPage> {
     if (_pendingSongId != null) return;
     setState(() => _pendingSongId = song.id);
     try {
-      await playSongFromList(
+      await playFromList(
         context,
         trackId: song.id,
         title: song.title,
@@ -354,10 +353,13 @@ class _SearchPageState extends State<SearchPage> {
     if (_playingAll) return;
     setState(() => _playingAll = true);
     try {
-      final outcome = await widget.library.playAll(songs, widget.player);
-      if (outcome.notice case final notice? when mounted) {
-        showMusicNotice(context, notice);
-      }
+      await playFromList(
+        context,
+        title: '搜索结果',
+        player: widget.player,
+        library: widget.library,
+        play: () => widget.library.playAll(songs, widget.player),
+      );
     } finally {
       if (mounted) setState(() => _playingAll = false);
     }

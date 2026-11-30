@@ -19,6 +19,7 @@ import 'lyrics_display.dart';
 import 'music_toast.dart';
 import 'playback_options.dart';
 import 'player_controls.dart';
+import 'share_actions.dart';
 import 'stem_mix_panel.dart';
 import 'workspace_page.dart';
 
@@ -38,14 +39,14 @@ Future<void> showNowPlaying(
   );
 }
 
-/// 点歌时先打开播放页，取址和音频准备在页面打开后完成。
-Future<void> playSongFromList(
+/// 先打开播放页，再准备单曲或整个列表。
+Future<void> playFromList(
   BuildContext context, {
-  required String trackId,
   required String title,
   required Playback player,
   required MusicLibrary library,
   required Future<PlaybackOutcome> Function() play,
+  String? trackId,
   bool openPlayer = true,
   VoidCallback? onOpenPlayer,
 }) async {
@@ -55,7 +56,8 @@ Future<void> playSongFromList(
 
   final current = player.trackPlayback;
   final notify = musicNoticeFor(context);
-  final request = openPlayer && current.playing && current.trackId == trackId
+  // 只有点播当前单曲可以直接打开播放页，播放全部仍需替换队列。
+  final request = trackId != null && openPlayer && current.playing && current.trackId == trackId
       ? null
       : Future<PlaybackOutcome>.microtask(play);
   Route<void>? destination;
@@ -68,7 +70,7 @@ Future<void> playSongFromList(
       destination = NowPlayingPage.route(
         player: player,
         library: library,
-        openingSong: request == null ? null : (title: title, result: request),
+        openingPlayback: request == null ? null : (title: title, result: request),
       );
       unawaited(Navigator.of(context).push<void>(destination));
     }
@@ -94,13 +96,13 @@ class NowPlayingPage extends StatelessWidget {
     required this.player,
     required this.library,
     this.showLyrics = false,
-    this.openingSong,
+    this.openingPlayback,
   });
 
   final Playback player;
   final MusicLibrary library;
   final bool showLyrics;
-  final ({String title, Future<PlaybackOutcome> result})? openingSong;
+  final ({String title, Future<PlaybackOutcome> result})? openingPlayback;
 
   static const routeName = '/now-playing';
 
@@ -108,14 +110,14 @@ class NowPlayingPage extends StatelessWidget {
     required Playback player,
     required MusicLibrary library,
     bool showLyrics = false,
-    ({String title, Future<PlaybackOutcome> result})? openingSong,
+    ({String title, Future<PlaybackOutcome> result})? openingPlayback,
   }) => MaterialPageRoute<void>(
     settings: const RouteSettings(name: routeName),
     builder: (_) => NowPlayingPage(
       player: player,
       library: library,
       showLyrics: showLyrics,
-      openingSong: openingSong,
+      openingPlayback: openingPlayback,
     ),
   );
 
@@ -132,7 +134,7 @@ class NowPlayingPage extends StatelessWidget {
       showLyrics: showLyrics,
       openingTitle: openingTitle,
     );
-    final pending = openingSong;
+    final pending = openingPlayback;
     final stage = pending == null ? buildStage() : FutureBuilder<PlaybackOutcome>(
       future: pending.result,
       builder: (context, snapshot) => buildStage(
@@ -358,6 +360,8 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                                       ),
                                     ),
                                   ),
+                                  if (track != null)
+                                    TrackShareButton(track: track, library: widget.library),
                                   SleepTimerButton(player: player),
                                 ],
                               ),
