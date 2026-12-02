@@ -1,7 +1,9 @@
 import 'package:audio_service/audio_service.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../music/music_library.dart';
 import '../player/playback.dart';
+import '../player/track.dart';
 import 'app_dialog.dart';
 import 'diffuse_menu.dart';
 import 'music_toast.dart';
@@ -22,12 +24,16 @@ class PlayerControls extends StatelessWidget {
   const PlayerControls({
     super.key,
     required this.player,
+    this.library,
+    this.track,
     this.compact = false,
     this.stage = false,
     this.showStageVolume = true,
   });
 
   final Playback player;
+  final MusicLibrary? library;
+  final Track? track;
 
   /// 迷你模式下只保留播放/暂停与切歌按钮，不画进度条，
   /// 否则底部播放条会占掉太多纵向空间。
@@ -81,6 +87,8 @@ class PlayerControls extends StatelessWidget {
                     builder: (context, snapshot) => PlaybackSeekBar(
                       key: ValueKey(snapshot.data?.id),
                       player: player,
+                      library: library,
+                      track: track?.id == snapshot.data?.id ? track : null,
                       duration: snapshot.data?.duration,
                       stage: stage,
                     ),
@@ -414,10 +422,14 @@ class PlaybackSeekBar extends StatefulWidget {
     super.key,
     required this.player,
     required this.duration,
+    this.library,
+    this.track,
     this.stage = false,
   });
 
   final Playback player;
+  final MusicLibrary? library;
+  final Track? track;
   final Duration? duration;
   final bool stage;
 
@@ -430,8 +442,28 @@ class _PlaybackSeekBarState extends State<PlaybackSeekBar> {
 
   @override
   Widget build(BuildContext context) {
+    final library = widget.library;
+    if (library == null) return _buildSeekBar(context, null);
+    return ListenableBuilder(
+      listenable: library,
+      builder: (context, _) => FutureBuilder<Duration?>(
+        future: library.trackChorusStart(widget.track),
+        builder: (context, snapshot) => _buildSeekBar(
+          context,
+          snapshot.connectionState == ConnectionState.done ? snapshot.data : null,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSeekBar(BuildContext context, Duration? start) {
     final duration = widget.duration;
-    final maximum = duration?.inMilliseconds.toDouble() ?? 0;
+    final durationMs = duration?.inMilliseconds ?? 0;
+    final maximum = durationMs > 0 ? durationMs.toDouble() : 0.0;
+    final chorusStart =
+        start != null && start >= Duration.zero && start.inMilliseconds < durationMs
+        ? start
+        : null;
     final labelStyle = Theme.of(context).textTheme.labelSmall;
     return StreamBuilder<Duration>(
       stream: widget.player.positionStream,
@@ -459,6 +491,13 @@ class _PlaybackSeekBarState extends State<PlaybackSeekBar> {
             if (mounted) setState(() => _dragPosition = null);
           },
         );
+        final markedSlider = chorusStart == null
+            ? slider
+            : _ChorusMarker(
+                slider: slider,
+                start: chorusStart,
+                fraction: chorusStart.inMilliseconds / maximum,
+              );
         if (widget.stage) {
           final timeStyle = labelStyle?.copyWith(
             color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -468,7 +507,7 @@ class _PlaybackSeekBarState extends State<PlaybackSeekBar> {
           );
           return Column(
             children: [
-              _StageSlider(child: slider),
+              _StageSlider(child: markedSlider),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
@@ -485,7 +524,7 @@ class _PlaybackSeekBarState extends State<PlaybackSeekBar> {
         return Row(
           children: [
             Text(elapsed, style: labelStyle),
-            Expanded(child: slider),
+            Expanded(child: markedSlider),
             Text(
               duration == null ? '--:--' : formatPlaybackTime(duration),
               style: labelStyle,
@@ -507,7 +546,7 @@ String formatPlaybackTime(Duration time) {
 class _StageSlider extends StatelessWidget {
   const _StageSlider({required this.child});
 
-  final Slider child;
+  final Widget child;
 
   @override
   Widget build(BuildContext context) {
@@ -527,6 +566,109 @@ class _StageSlider extends StatelessWidget {
         overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
       ),
       child: child,
+    );
+  }
+}
+
+class _ChorusMarker extends StatelessWidget {
+  const _ChorusMarker({
+    required this.slider,
+    required this.start,
+    required this.fraction,
+  });
+
+  final Slider slider;
+  final Duration start;
+  final double fraction;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final sliderTheme = SliderTheme.of(context);
+    final SliderTrackShape trackShape =
+        sliderTheme.trackShape ?? const RoundedRectSliderTrackShape();
+    return Tooltip(
+      message: '副歌 ${formatPlaybackTime(start)}',
+      child: SliderTheme(
+        data: sliderTheme.copyWith(
+          trackShape: _ChorusTrackShape(
+            trackShape,
+            fraction,
+            theme.colorScheme.tertiary,
+          ),
+        ),
+        child: slider,
+      ),
+    );
+  }
+}
+
+/// 在原有轨道上画标记，沿用滑块的坐标和点击、拖动行为。
+class _ChorusTrackShape extends SliderTrackShape {
+  const _ChorusTrackShape(this.track, this.fraction, this.color);
+
+  final SliderTrackShape track;
+  final double fraction;
+  final Color color;
+
+  @override
+  bool get isRounded => track.isRounded;
+
+  @override
+  Rect getPreferredRect({
+    required RenderBox parentBox,
+    Offset offset = Offset.zero,
+    required SliderThemeData sliderTheme,
+    bool isEnabled = false,
+    bool isDiscrete = false,
+  }) => track.getPreferredRect(
+    parentBox: parentBox,
+    offset: offset,
+    sliderTheme: sliderTheme,
+    isEnabled: isEnabled,
+    isDiscrete: isDiscrete,
+  );
+
+  @override
+  void paint(
+    PaintingContext context,
+    Offset offset, {
+    required RenderBox parentBox,
+    required SliderThemeData sliderTheme,
+    required Animation<double> enableAnimation,
+    required Offset thumbCenter,
+    Offset? secondaryOffset,
+    bool isEnabled = false,
+    bool isDiscrete = false,
+    required TextDirection textDirection,
+  }) {
+    track.paint(
+      context,
+      offset,
+      parentBox: parentBox,
+      sliderTheme: sliderTheme,
+      enableAnimation: enableAnimation,
+      thumbCenter: thumbCenter,
+      secondaryOffset: secondaryOffset,
+      isEnabled: isEnabled,
+      isDiscrete: isDiscrete,
+      textDirection: textDirection,
+    );
+    final rect = getPreferredRect(
+      parentBox: parentBox,
+      offset: offset,
+      sliderTheme: sliderTheme,
+      isEnabled: isEnabled,
+      isDiscrete: isDiscrete,
+    );
+    final position = textDirection == TextDirection.ltr ? fraction : 1 - fraction;
+    final center = Offset(rect.left + rect.width * position, rect.center.dy);
+    context.canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromCenter(center: center, width: 3, height: rect.height + 6),
+        const Radius.circular(1.5),
+      ),
+      Paint()..color = color,
     );
   }
 }

@@ -467,6 +467,22 @@ class KugouMusicApi {
     }
   }
 
+  /// 查询单首歌的高潮起点。酷狗可能将不同音质的哈希映射到同一条记录。
+  Future<Duration?> chorusStart(String hash) async {
+    final json = await client.get(
+      Uri.https('expendablekmrcdn.kugou.com', '/v1/audio_climax/audio'),
+      extraParams: {'data': jsonEncode([{'hash': hash}])},
+      includeSession: false,
+    );
+    if (json['status']?.toString() != '1') {
+      throw const KugouFailure('酷狗未能读取副歌时间。');
+    }
+    final data = json['data'];
+    final row = data is List ? data.firstOrNull : null;
+    final start = row is Map ? int.tryParse('${row['start_time']}') : null;
+    return start == null || start < 0 ? null : Duration(milliseconds: start);
+  }
+
   /// 排行榜列表。
   Future<List<Playlist>> rankList({bool withSongs = true}) async {
     final json = await client.get(

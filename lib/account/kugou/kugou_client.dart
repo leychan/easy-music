@@ -44,6 +44,7 @@ class KugouClient {
     Map<String, Object?> extraParams = const {},
     String? userAgent,
     Map<String, String> headers = const {},
+    bool includeSession = true,
     bool? lite,
     Duration timeout = const Duration(seconds: 15),
   }) => _send(
@@ -52,6 +53,7 @@ class KugouClient {
     extraParams: extraParams,
     userAgent: userAgent,
     extraHeaders: headers,
+    includeSession: includeSession,
     lite: lite,
     timeout: timeout,
   );

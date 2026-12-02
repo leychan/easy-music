@@ -43,6 +43,7 @@ class ResolvedTrack {
 class MusicLibrary extends ChangeNotifier {
   MusicLibrary(this._account, {SessionStore? store})
     : _store = store, discoverCache = DiscoverCache(store) {
+    _clientReady = _account.client != null;
     _account.addListener(_onAccountChanged);
   }
 
@@ -63,6 +64,7 @@ class MusicLibrary extends ChangeNotifier {
   final _pendingCovers = <(bool, int), Future<Map<int, String>>>{};
   final _artistImages = <String, List<String>>{};
   final _pendingArtistImages = <String, Future<List<String>>>{};
+  final _chorusStarts = <String, Future<Duration?>>{};
   final _favoriteCommands = Lock();
   final _favoriteSongs = <String, Song>{};
   final _favoriteRequests = <((int, String), String), Future<bool>>{};
@@ -71,6 +73,7 @@ class MusicLibrary extends ChangeNotifier {
   Playlist? _favoritePlaylist;
   DateTime? _favoritesReadAt;
   bool _disposed = false;
+  late bool _clientReady;
 
   KugouMusicApi? get api {
     final client = _account.client;
@@ -87,6 +90,9 @@ class MusicLibrary extends ChangeNotifier {
   void _onAccountChanged() {
     // 换账号会改变会员权限，旧的播放地址可能已经是低音质了。
     _urlCache.clear();
+    final ready = _account.client != null;
+    final clientChanged = _clientReady != ready;
+    _clientReady = ready;
     final owner = _favoriteScope(_account.session);
     if (owner != _favoriteOwner) {
       _favoriteOwner = owner;
@@ -96,6 +102,8 @@ class MusicLibrary extends ChangeNotifier {
       _favoritesReadAt = null;
       notifyListeners();
       unawaited(loadFavorites());
+    } else if (clientChanged) {
+      notifyListeners();
     }
   }
 
@@ -860,6 +868,44 @@ class MusicLibrary extends ChangeNotifier {
     return findSongByHash(title: track.title, hash: hash);
   }
 
+  /// 队列中的临时地址打不开时，用当前账号为同一个歌曲版本重新取址。
+  Future<Track?> refreshQueuedTrack(Track track, AudioQuality preferredQuality) async {
+    final session = _account.session;
+    if (session == null || _disposed) return null;
+    if (track.isCloud) {
+      if (!track.id.startsWith('cloud:${session.userid}:')) return null;
+      final seen = <String>{};
+      for (var page = 1; ; page++) {
+        if (_disposed || !identical(_account.session, session)) return null;
+        final rows = await cloudTracks(page);
+        final item = rows.where((row) => row.id == track.id).firstOrNull;
+        if (item != null) {
+          final address = await _readyApi.cloudAddress(item);
+          if (_disposed || !identical(_account.session, session)) return null;
+          return track.copyWith(source: address);
+        }
+        if (rows.length < 30 || !seen.add(rows.first.id)) break;
+      }
+      return null;
+    }
+    final hash = track.kugouHash;
+    if (hash == null) return null;
+    final song = await _findCatalogTrack(track, hash);
+    if (song == null || _disposed || !identical(_account.session, session)) return null;
+    final url = await songUrl(
+      song,
+      refresh: true,
+      quality: track.audioQuality ?? preferredQuality,
+    );
+    if (url == null || _disposed || !identical(_account.session, session)) return null;
+    return track.copyWith(
+      source: Uri.parse(url.url),
+      albumAudioId: song.albumAudioId,
+      albumId: song.albumId,
+      audioQuality: url.quality,
+    );
+  }
+
   /// 旧队列可能缺少专辑音频编号，按哈希找回同一个歌曲版本。
   Future<Song?> findSongByHash({required String title, required String hash}) async {
     final matches = await search(title);
@@ -1060,6 +1106,24 @@ class MusicLibrary extends ChangeNotifier {
     return await api?.lyrics(Song(
       hash: hash, title: track.title, duration: duration ?? track.duration,
     ));
+  }
+
+  Future<Duration?>? trackChorusStart(Track? track) {
+    final hash = track?.lyricHash?.toLowerCase();
+    final musicApi = api;
+    if (hash == null || musicApi == null) return null;
+    final cached = _chorusStarts[hash];
+    if (cached != null) return cached;
+    if (_chorusStarts.length >= _cacheLimit) {
+      _chorusStarts.remove(_chorusStarts.keys.first);
+    }
+    // 两个进度条共用一次请求。请求失败时，下次打开仍可重试。
+    late final Future<Duration?> request;
+    request = musicApi.chorusStart(hash).onError<Exception>((_, _) {
+      if (_chorusStarts[hash] == request) _chorusStarts.remove(hash);
+      return null;
+    });
+    return _chorusStarts[hash] = request;
   }
 
   Future<String?> downloadLyrics(LyricVersion version) async =>

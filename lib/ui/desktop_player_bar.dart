@@ -153,8 +153,10 @@ class DesktopPlayerBar extends StatelessWidget {
                         padding: wide ? null : const EdgeInsets.symmetric(horizontal: 4),
                       ),
                       child: PlaybackSeekBar(
-                        key: ValueKey(current?.id),
+                        key: ValueKey(snapshot.data?.id),
                         player: player,
+                        library: library,
+                        track: track?.id == snapshot.data?.id ? track : null,
                         duration: snapshot.data?.duration,
                       ),
                     ),

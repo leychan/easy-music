@@ -57,6 +57,30 @@ void main() {
     'SQFileHash': '0A69169202DE95AAF24A9944CCF0730D',
   };
 
+  test('按单个哈希查询毫秒起点，接受酷狗返回的标准音质哈希', () async {
+    final client = clientReturning((request) => {
+      'status': 1,
+      'data': [
+        {'hash': 'STANDARD', 'start_time': '80800', 'end_time': '107480'},
+      ],
+    })..session = const KugouSession(
+        userid: 1, token: 'test-token', nickname: '', avatar: '',
+      );
+    final api = KugouMusicApi(client);
+    expect(await api.chorusStart('other-quality'), const Duration(milliseconds: 80800));
+    final url = requests.single.url;
+    expect(url.host, 'expendablekmrcdn.kugou.com');
+    expect(url.path, '/v1/audio_climax/audio');
+    expect(url.queryParameters['data'], '[{"hash":"other-quality"}]');
+    expect(url.queryParameters.containsKey('token'), isFalse);
+    expect(url.queryParameters.containsKey('userid'), isFalse);
+  });
+
+  test('酷狗没有副歌数据时返回空结果', () async {
+    final client = clientReturning((_) => {'status': 1, 'data': [{}]});
+    expect(await KugouMusicApi(client).chorusStart('missing'), isNull);
+  });
+
   group('Song 解析', () {
     test('搜索结果的字段映射到 Song', () {
       final song = Song.fromJson(rawSong().cast<String, dynamic>());

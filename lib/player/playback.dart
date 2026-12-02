@@ -43,6 +43,19 @@ class Playback extends BaseAudioHandler {
       final state = event.playbackEvent.processingState;
       if (state == audio.ProcessingState.ready || state == audio.ProcessingState.completed) {
         _pendingOriginalTrackId = null;
+        if (event.playbackEvent.errorCode == null &&
+            _sourceStart?.seekFailure == null &&
+            _sourceStart?.handlingFailure != true) {
+          _sourceStart = null;
+        }
+      }
+      // 同步引擎实时曲目索引，避免出错退回 idle 时跳回早前的旧索引。
+      if (!_updatingQueue && _pendingOriginalTrackId == null) {
+        final engineIndex = event.playbackEvent.currentIndex;
+        if (engineIndex != null && engineIndex >= 0 && engineIndex < tracks.value.length &&
+            (state != audio.ProcessingState.idle || event.playbackEvent.errorCode != null)) {
+          _selectedIndex = engineIndex;
+        }
       }
       _publish();
     });
@@ -78,6 +91,7 @@ class Playback extends BaseAudioHandler {
   Future<void> Function()? onExit;
   bool Function(Track)? isNotificationFavorite;
   Future<void> Function(Track)? onToggleNotificationFavorite;
+  Future<Track?> Function(Track, AudioQuality)? refreshTrackSource;
   final message = ValueNotifier<String?>(null);
 
   static const _stemButtonPreference = 'show_stem_mix_button';
@@ -91,6 +105,7 @@ class Playback extends BaseAudioHandler {
   int _selectedIndex = 0;
   Duration _savedPosition = Duration.zero;
   String? _pendingOriginalTrackId;
+  _SourceStart? _sourceStart;
   String? _lastPlayedId;
   Timer? _positionTimer;
   Timer? _progressSaveTimer;
@@ -113,9 +128,14 @@ class Playback extends BaseAudioHandler {
   /// 等待新队列时给界面展示「全部播放」的首曲，实际播放状态由媒体会话报告。
   ValueListenable<QueuePreparation?> get queuePreparation => _queuePreparation;
 
-  int get _originalIndex => _player.processingState == audio.ProcessingState.idle
-      ? _selectedIndex
-      : _pendingOriginalIndex ?? _player.currentIndex ?? _selectedIndex;
+  int get _originalIndex {
+    if (_player.processingState == audio.ProcessingState.idle) return _selectedIndex;
+    final pending = _pendingOriginalIndex;
+    if (pending != null) return pending;
+    final engine = _player.currentIndex;
+    if (engine != null && engine >= 0 && engine < tracks.value.length) return engine;
+    return _selectedIndex;
+  }
 
   int? get _pendingOriginalIndex {
     final id = _pendingOriginalTrackId;
@@ -282,6 +302,7 @@ class Playback extends BaseAudioHandler {
     bool preload = false,
   }) {
     _pendingOriginalTrackId = null;
+    _sourceStart = null;
     return _player.setAudioSources(
       tracks.map(_audioSource).toList(),
       preload: preload,
@@ -705,19 +726,36 @@ class Playback extends BaseAudioHandler {
       await _replaceQueue(remaining);
       return !_queueDirty;
     }
-    final removingMix = old[slot].id == stemMixer?.trackId;
-    final resumeAfterRemove = removingMix && playbackState.value.playing;
+    final current = index;
+    final removingCurrent = slot == current;
+    final removingTail = slot == remaining.length;
+    final wrapToStart = removingTail && _player.loopMode == audio.LoopMode.all;
+    // 只有还有下一首或列表循环回到队首时，删除当前歌曲才自动续播。
+    final resumeAfterRemove = removingCurrent && playbackState.value.playing &&
+        (!removingTail || wrapToStart);
     await _changeQueue(remaining, () async {
-      if (removingMix) await _closeMix();
-      if (_player.processingState == audio.ProcessingState.idle) {
-        final current = index;
+      if (removingCurrent) {
+        // Linux 原地删除正在播的队尾可能让引擎停住，只更新歌曲索引。
+        // 先确定新曲目，再从头加载，界面和音源就使用同一个索引。
+        _cancelFade();
+        await _closeMix();
+        await _player.stop();
+        await _restoreVolume();
+        _selectedIndex = wrapToStart ? 0 : slot.clamp(0, remaining.length - 1);
+        _savedPosition = Duration.zero;
+        await _setSources(remaining, _selectedIndex, _savedPosition);
+        message.value = null;
+      } else if (_player.processingState == audio.ProcessingState.idle) {
         _selectedIndex = (slot < current ? current - 1 : current).clamp(
           0,
           remaining.length - 1,
         );
-        if (slot == current) _savedPosition = Duration.zero;
         await _setSources(remaining, _selectedIndex, _savedPosition);
       } else {
+        _selectedIndex = (slot < current ? current - 1 : current).clamp(
+          0,
+          remaining.length - 1,
+        );
         await _player.removeAudioSourceAt(slot);
       }
     });
@@ -1302,7 +1340,7 @@ class Playback extends BaseAudioHandler {
     }
   }
 
-  Future<void> _start({bool switchedTrack = false}) async {
+  Future<void> _start({bool switchedTrack = false, bool canRefreshSource = true}) async {
     message.value = null;
     try {
       final mixer = stemMixer;
@@ -1326,10 +1364,12 @@ class Playback extends BaseAudioHandler {
       } else {
         if (_player.processingState == audio.ProcessingState.idle) {
           // 引擎冷加载时可能先报告队列首曲和零进度。就绪前继续显示已选曲目。
-          _pendingOriginalTrackId = tracks.value.elementAtOrNull(_selectedIndex)?.id;
+          final track = tracks.value.elementAtOrNull(_selectedIndex);
+          _pendingOriginalTrackId = track?.id;
+          _sourceStart = track == null ? null : _SourceStart(track, _savedPosition, canRefreshSource);
         }
         // play() 会等到暂停或播完，不能占住处理切歌、暂停的锁。
-        unawaited(_playUntilPaused());
+        unawaited(_playUntilPaused(_sourceStart));
       }
       _fadeInWhenReady();
     } on Exception {
@@ -1339,12 +1379,17 @@ class Playback extends BaseAudioHandler {
     }
   }
 
-  Future<void> _playUntilPaused() async {
+  Future<void> _playUntilPaused(_SourceStart? start) async {
     try {
       await _player.play();
     } on audio.PlayerInterruptedException {
       // 用户切歌或停止时，正在加载的播放请求会被取消。
     } catch (error) {
+      if (start != null && !identical(_sourceStart, start)) return;
+      if (start != null && error is audio.PlayerException) {
+        _reportPlayerError(error);
+        return;
+      }
       await _player.pause();
       _cancelFade();
       await _restoreVolume();
@@ -1357,6 +1402,101 @@ class Playback extends BaseAudioHandler {
   }
 
   void _reportPlayerError(audio.PlayerException error) {
+    var start = _sourceStart;
+    if (start == null && !_updatingQueue && _player.playing && stemMixer?.active != true) {
+      // 自动切歌或非酷狗音源出错不会经过 _start；统一停住引擎并锁定到报错曲目，
+      // 避免引擎退回 idle 后界面跳回旧的 _selectedIndex 或停留在转圈状态。
+      final event = _player.playbackEvent;
+      final rawSlot = error.index ?? event.currentIndex;
+      final slot = rawSlot != null && rawSlot >= 0 && rawSlot < tracks.value.length
+          ? rawSlot
+          : _selectedIndex;
+      final track = tracks.value.elementAtOrNull(slot);
+      if (track != null) {
+        _selectedIndex = slot;
+        final position = event.currentIndex == slot ? event.updatePosition : Duration.zero;
+        final canRefresh = (track.kugouHash != null || track.isCloud) && refreshTrackSource != null;
+        _sourceStart = start = _SourceStart(track, position, canRefresh);
+      }
+    }
+    if (start != null) {
+      final errorIndex = error.index;
+      if (start.seekFailure != null && errorIndex != null &&
+          tracks.value.elementAtOrNull(errorIndex)?.id != start.track.id) {
+        return;
+      }
+      // Android 冷加载失败可以只发错误事件，play() 此时仍在等待。
+      // 错误事件和 play() 的异常都走这里，同一次加载只处理一次。
+      if (!start.handlingFailure) {
+        start.handlingFailure = true;
+        start.seekFailure?.complete();
+        unawaited(_recoverSourceStart(start, error));
+      }
+      return;
+    }
+    _showPlayerError(error);
+  }
+
+  Future<void> _recoverSourceStart(_SourceStart start, audio.PlayerException error) async {
+    final refresh = start.canRefresh && (start.track.kugouHash != null || start.track.isCloud)
+        ? refreshTrackSource
+        : null;
+    Track? replacement;
+    try {
+      final stopped = await _commands.synchronized(() async {
+        if (!identical(_sourceStart, start)) return false;
+        final slot = tracks.value.indexWhere(
+          (track) => track.id == start.track.id && track.source == start.track.source,
+        );
+        if (slot < 0) {
+          _sourceStart = null;
+          return false;
+        }
+        _selectedIndex = slot;
+        _savedPosition = start.position;
+        _cancelFade();
+        await _player.stop();
+        await _restoreVolume();
+        _publish();
+        return true;
+      });
+      if (!stopped) return;
+      // 取址期间仍可以暂停、清空或切歌，拿到地址后再确认播放请求是否有效。
+      if (refresh != null) replacement = await refresh(start.track, preferredQuality.value);
+    } on Exception {
+      // 取址或停止失败时保留原始的播放错误。
+    }
+
+    await _commands.synchronized(() async {
+      if (!identical(_sourceStart, start)) return;
+      _sourceStart = null;
+      final slot = index;
+      final current = tracks.value.elementAtOrNull(slot);
+      if (current?.id != start.track.id || current?.source != start.track.source) return;
+      final refreshed = replacement;
+      if (refreshed == null || current == null) {
+        // 对齐空闲引擎的目标索引和进度，避免下次点击播放仍沿用失败前的旧位置。
+        if (current != null) await _player.seek(_savedPosition, index: slot);
+        _showPlayerError(error);
+        return;
+      }
+      final updated = [...tracks.value];
+      updated[slot] = current.copyWith(
+        source: refreshed.source,
+        albumAudioId: refreshed.albumAudioId,
+        albumId: refreshed.albumId,
+        audioQuality: refreshed.audioQuality,
+      );
+      try {
+        await _changeQueue(updated, () => _setSources(updated, slot, _savedPosition));
+        await _start(canRefreshSource: false);
+      } on Exception {
+        _showPlayerError(error);
+      }
+    });
+  }
+
+  void _showPlayerError(audio.PlayerException error) {
     // 保留 Android 播放器的错误码，日志和界面不暴露带授权的音频链接。
     final notice = !Platform.isAndroid ? '播放失败，请检查文件或链接。' : switch (error.code) {
       2007 => 'Android 拦截了这首歌的 HTTP 播放地址（错误码 2007）。',
@@ -1381,6 +1521,7 @@ class Playback extends BaseAudioHandler {
   });
 
   Future<void> _pauseAndSave() async {
+    _sourceStart = null;
     _continuation?.advanceFrom = null;
     try {
       await _fadeOut();
@@ -1410,6 +1551,7 @@ class Playback extends BaseAudioHandler {
   }
 
   Future<void> _stopAndSave() async {
+    _sourceStart = null;
     _continuation?.advanceFrom = null;
     _cancelFade();
     saveProgress();
@@ -1534,6 +1676,7 @@ class Playback extends BaseAudioHandler {
   }
 
   Future<void> _selectAndPlay(int slot, {bool switchedTrack = false}) async {
+    _sourceStart = null;
     _savedPosition = Duration.zero;
     final mixer = stemMixer;
     if (mixer?.active == true) {
@@ -1551,12 +1694,32 @@ class Playback extends BaseAudioHandler {
       _selectedIndex = slot;
       await _setSources(tracks.value, slot, Duration.zero);
     } else {
+      _selectedIndex = slot;
       // 使用新曲目的默认起点，避免 Linux 后端切歌时对旧曲目执行拖动。
-      await _player.seek(null, index: slot);
+      final seekFailure = Completer<void>();
+      final start = _SourceStart(tracks.value[slot], Duration.zero, true, seekFailure: seekFailure);
+      _sourceStart = start;
+      try {
+        // Android 音源报错时可能不返回 seek 的结果，收到错误就释放命令锁，让重试接手。
+        await Future.any<void>([_player.seek(null, index: slot), seekFailure.future]);
+      } finally {
+        if (!start.handlingFailure && identical(_sourceStart, start)) _sourceStart = null;
+      }
+      if (start.handlingFailure) return;
     }
     await _start(switchedTrack: switchedTrack);
     saveProgress();
   }
+}
+
+class _SourceStart {
+  _SourceStart(this.track, this.position, this.canRefresh, {this.seekFailure});
+
+  final Track track;
+  final Duration position;
+  final bool canRefresh;
+  final Completer<void>? seekFailure;
+  bool handlingFailure = false;
 }
 
 class _QueueContinuation {

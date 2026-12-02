@@ -1792,6 +1792,71 @@ void main() {
     expect(find.byTooltip('播放').hitTestable(), findsOneWidget);
   });
 
+  testWidgets('有副歌时间才显示标记，切到仅有重复歌词的歌时清除', (tester) async {
+    const duration = Duration(minutes: 1);
+    const lyrics = '[00:12][00:32]一起出发\n[00:15][00:35]唱着同一首歌';
+    final source = Uri.parse('https://example.org/test.mp3');
+    final online = Track(id: 'kg:TEST', title: '在线', source: source);
+    final missing = Track(id: 'kg:MISSING', title: '无副歌时间', source: source, lyrics: lyrics);
+    final local = Track(id: 'local', title: '本地', source: Uri.file('/tmp/music.mp3'), lyrics: lyrics);
+    final store = SessionStore(':memory:');
+    final player = _LyricPlayback(store);
+    var requests = 0;
+    final account = Account(client: KugouClient(
+      KugouDevice(guid: 'chorus-test', mac: '02:00:00:00:00:00'),
+      client: MockClient((request) async {
+        expect(request.url.path, '/v1/audio_climax/audio');
+        requests++;
+        final data = request.url.queryParameters['data'];
+        return http.Response(
+          data?.contains('"missing"') == true
+              ? '{"status":1,"data":[{}]}'
+              : '{"status":1,"data":[{"start_time":"30000"}]}',
+          200,
+        );
+      }),
+    ));
+    final library = MusicLibrary(account);
+    addTearDown(store.close);
+    addTearDown(player.positions.close);
+    addTearDown(account.dispose);
+    addTearDown(library.dispose);
+
+    Widget bars(Track track) => MaterialApp(
+      home: Scaffold(body: Column(
+        children: [
+          for (final stage in [false, true])
+            PlaybackSeekBar(
+              key: ValueKey((track.id, stage)),
+              player: player,
+              library: library,
+              track: track,
+              duration: duration,
+              stage: stage,
+            ),
+        ],
+      )),
+    );
+
+    await tester.pumpWidget(bars(online));
+    await tester.pumpAndSettle();
+    final known = find.byTooltip('副歌 00:30');
+    expect(known, findsNWidgets(2));
+    expect(requests, 1);
+    await tester.tap(find.byType(Slider).last);
+    expect(player.lastSeek, const Duration(seconds: 30));
+
+    final marker = find.byWidgetPredicate(
+      (widget) => widget is Tooltip && widget.message?.startsWith('副歌') == true,
+    );
+    for (final track in [missing, local]) {
+      await tester.pumpWidget(bars(track));
+      await tester.pumpAndSettle();
+      expect(marker, findsNothing);
+    }
+    expect(requests, 2);
+  });
+
   testWidgets('播放舞台歌词向上滚到中央，点按歌词不跳转', (tester) async {
     const secondLine = '第二句歌词比较长所以会自动换行';
     final store = SessionStore(':memory:');

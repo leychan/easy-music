@@ -364,6 +364,252 @@ void main() {
     expect(player.tracks.value.map((item) => item.id), ['fm1', 'manual', 'fm2']);
   });
 
+  for (final (name, slot, target, mode, wasPlaying, resumes) in [
+    ('顺序播放删除队尾后暂停，可手动播放前一首', 4, 3, AudioServiceRepeatMode.none, true, false),
+    ('单曲循环删除队尾后暂停，可手动播放前一首', 4, 3, AudioServiceRepeatMode.one, true, false),
+    ('列表循环删除队尾，从队首接着播', 4, 0, AudioServiceRepeatMode.all, true, true),
+    ('播放中删除中间曲目，接着播后一首', 2, 2, AudioServiceRepeatMode.none, true, true),
+    ('暂停时删除队尾，保留暂停状态并可接着播', 4, 0, AudioServiceRepeatMode.all, false, false),
+  ]) {
+    test(name, () async {
+      final native = _NativePlayer();
+      final store = SessionStore(':memory:');
+      final queue = [for (var i = 0; i < 5; i++) track('song-$i')];
+      final remaining = [...queue]..removeAt(slot);
+      store.replaceQueue(SavedSession(queue, slot, Duration.zero));
+      final player = Playback(store);
+      addTearDown(store.close);
+      addTearDown(player.clearQueue);
+      await player.restore();
+      await player.setRepeatMode(mode);
+      final ready = player.playbackState.firstWhere(
+        (state) => state.queueIndex == slot &&
+            state.processingState == AudioProcessingState.ready && state.playing,
+      );
+      await player.play();
+      await ready.timeout(const Duration(seconds: 2));
+      if (!wasPlaying) await player.pause();
+
+      expect(await player.remove(queue[slot]), isTrue);
+      expect(native.removals, 0);
+      final selected = remaining[target].id;
+      expect(player.tracks.value.map((item) => item.id), remaining.map((item) => item.id));
+      expect(player.mediaItem.value?.id, selected);
+      expect(store.read().index, target);
+      expect(store.read().position, Duration.zero);
+      if (!resumes) {
+        expect(player.trackPlayback, (trackId: selected, playing: false));
+        expect(native.loadedIndices, [slot]);
+        await player.play();
+      }
+      await player.playbackState.firstWhere(
+        (state) => state.queueIndex == target &&
+            state.processingState == AudioProcessingState.ready && state.playing,
+      ).timeout(const Duration(seconds: 2));
+      expect(player.trackPlayback, (trackId: selected, playing: true));
+      expect(native.loadedIndices, [slot, target]);
+    });
+  }
+
+  for (final (name, freshFails, pauseDuringRefresh) in [
+    ('删除队尾后队首音源失败，更新酷狗地址后继续播放', false, false),
+    ('更新后的队首音源仍失败，停在队首且只重试一次', true, false),
+    ('等待队首更新地址时暂停，迟到的结果不会自动播放', false, true),
+  ]) {
+    test(name, () async {
+      final expired = Uri.parse('https://example.org/expired.mp3');
+      final fresh = Uri.parse('https://example.org/fresh.mp3');
+      final native = _NativePlayer(
+        failLoad: (source) => source == expired || (freshFails && source == fresh),
+      );
+      final first = Track(id: 'kg:FIRST', title: '队首', source: expired, lyrics: '已有歌词');
+      final last = track('last');
+      final store = SessionStore(':memory:');
+      store.replaceQueue(SavedSession([first, last], 1, Duration.zero));
+      final player = Playback(store);
+      addTearDown(store.close);
+      addTearDown(player.clearQueue);
+      final requested = Completer<Track>();
+      final refreshed = Completer<Track?>();
+      var requests = 0;
+      player.refreshTrackSource = (track, _) {
+        if (++requests == 1) requested.complete(track);
+        return refreshed.future;
+      };
+      final failed = Completer<void>();
+      player.message.addListener(() {
+        if (player.message.value?.startsWith('播放失败') == true && !failed.isCompleted) {
+          failed.complete();
+        }
+      });
+      const timeout = Duration(seconds: 2);
+      Future<void> waitForPlayback(int slot) => player.playbackState.firstWhere(
+        (state) => state.queueIndex == slot &&
+            state.processingState == AudioProcessingState.ready && state.playing,
+      ).timeout(timeout);
+      await player.restore();
+      await player.setRepeatMode(AudioServiceRepeatMode.all);
+      await player.play();
+      await waitForPlayback(1);
+
+      expect(await player.remove(last), isTrue);
+      final requestedTrack = await requested.future.timeout(timeout);
+      expect((requestedTrack.id, requestedTrack.source), (first.id, expired));
+      expect(player.trackPlayback, (trackId: first.id, playing: false));
+      if (pauseDuringRefresh) await player.pause();
+      refreshed.complete(first.copyWith(source: fresh));
+
+      if (pauseDuringRefresh) {
+        await Future<void>.delayed(Duration.zero);
+        expect(player.trackPlayback, (trackId: first.id, playing: false));
+        expect(store.read().tracks.single.source, expired);
+        expect(native.loadedIndices, [1, 0]);
+      } else {
+        if (freshFails) {
+          await failed.future.timeout(timeout);
+          expect(player.trackPlayback, (trackId: first.id, playing: false));
+        } else {
+          await waitForPlayback(0);
+          expect(player.trackPlayback, (trackId: first.id, playing: true));
+          expect(player.message.value, isNull);
+        }
+        expect(store.read().tracks.single.source, fresh);
+        expect(store.read().tracks.single.lyrics, first.lyrics);
+        expect(native.loadedIndices, [1, 0, 0]);
+      }
+      expect(requests, 1);
+    });
+  }
+
+  for (final (name, manual, paused) in [
+    ('自动下一首加载失败后，按引擎报告的曲目重新取址', false, false),
+    ('播放中手动切歌卡在 seek 时，按所选曲目重新取址', true, false),
+    ('暂停后手动点歌，音源失败时也会重新取址并播放', true, true),
+  ]) {
+    test(name, () async {
+      final native = _NativePlayer(failSeekAt: manual ? 1 : null);
+      final first = track('first');
+      final failed = Track(
+        id: 'kg:FAILED',
+        title: '下一首',
+        source: Uri.parse('https://example.org/old.mp3'),
+      );
+      final fresh = failed.copyWith(source: Uri.parse('https://example.org/fresh.mp3'));
+      final store = SessionStore(':memory:');
+      final player = Playback(store);
+      addTearDown(store.close);
+      addTearDown(player.clearQueue);
+      final requested = <String>[];
+      player.refreshTrackSource = (track, _) async {
+        requested.add(track.id);
+        return fresh;
+      };
+      const timeout = Duration(seconds: 2);
+      Future<void> ready(int slot) => player.playbackState.firstWhere(
+        (state) => state.queueIndex == slot &&
+            state.processingState == AudioProcessingState.ready && state.playing,
+      ).timeout(timeout);
+
+      await player.replaceTracks([first, failed]);
+      await ready(0);
+      if (paused) await player.pause();
+
+      if (manual) {
+        await player.skipToQueueItem(1).timeout(timeout);
+      } else {
+        await native.emit(index: 1, loading: true);
+        await native.emit(index: 1, errorCode: 0);
+      }
+      await ready(1);
+      expect(requested, [failed.id]);
+      expect(native.loadedIndices, [0, 1]);
+      expect(player.trackPlayback, (trackId: failed.id, playing: true));
+      expect(store.read().tracks.map((track) => track.source), [first.source, fresh.source]);
+      expect(store.read().index, 1);
+    });
+  }
+
+  test('从队列中间切到队尾后自动切歌或非酷狗曲目失败时，不会跳回旧索引且停止在出错曲目', () async {
+    var shouldFailFirst = true;
+    final native = _NativePlayer(
+      failLoad: (source) => shouldFailFirst && source == Uri.parse('https://example.org/song-0.mp3'),
+    );
+    final queue = [for (var i = 0; i < 5; i++) track('song-$i')];
+    final store = SessionStore(':memory:');
+    // 模拟上次冷启动停在队列中间（索引 2）。
+    store.replaceQueue(SavedSession(queue, 2, Duration.zero));
+    final player = Playback(store);
+    addTearDown(store.close);
+    addTearDown(player.clearQueue);
+    const timeout = Duration(seconds: 2);
+    Future<void> ready(int slot) => player.playbackState.firstWhere(
+      (state) => state.queueIndex == slot &&
+          state.processingState == AudioProcessingState.ready && state.playing,
+    ).timeout(timeout);
+    await player.restore();
+    await player.setRepeatMode(AudioServiceRepeatMode.all);
+    await player.play();
+    await ready(2);
+
+    // 切到最后一首（索引 4）后，列表循环回到队首（索引 0）并触发播放报错。
+    await player.skipToQueueItem(4);
+    await ready(4);
+    final failed = Completer<void>();
+    player.message.addListener(() {
+      if (player.message.value?.startsWith('播放失败') == true && !failed.isCompleted) {
+        failed.complete();
+      }
+    });
+    await native.emit(index: 0, loading: true);
+    await native.emit(index: 0, errorCode: 0);
+    await failed.future.timeout(timeout);
+
+    // 必须停在出错的队首，不能跳回中间的 song-2，也不能卡在 playing=true。
+    expect(player.index, 0);
+    expect(player.mediaItem.value?.id, 'song-0');
+    expect(player.trackPlayback, (trackId: 'song-0', playing: false));
+
+    // 音源恢复后手动点击播放，加载的仍然是 song-0。
+    shouldFailFirst = false;
+    await player.play();
+    await ready(0);
+    expect(native.loadedIndices, [2, 0]);
+    expect(player.trackPlayback, (trackId: 'song-0', playing: true));
+  });
+
+  test('列表循环删除队尾后，队首云盘歌曲地址失效时自动刷新并续播', () async {
+    final expired = Uri.parse('https://example.org/cloud-expired.mp3');
+    final fresh = Uri.parse('https://example.org/cloud-fresh.mp3');
+    _NativePlayer(failLoad: (source) => source == expired);
+    final cloudFirst = Track(id: 'cloud:100:HASH', title: '云盘队首', source: expired);
+    final last = track('last');
+    final store = SessionStore(':memory:');
+    store.replaceQueue(SavedSession([cloudFirst, last], 1, Duration.zero));
+    final player = Playback(store);
+    addTearDown(store.close);
+    addTearDown(player.clearQueue);
+    final requested = <String>[];
+    player.refreshTrackSource = (track, _) async {
+      requested.add(track.id);
+      return track.copyWith(source: fresh);
+    };
+    const timeout = Duration(seconds: 2);
+    Future<void> ready(int slot) => player.playbackState.firstWhere(
+      (state) => state.queueIndex == slot &&
+          state.processingState == AudioProcessingState.ready && state.playing,
+    ).timeout(timeout);
+    await player.restore();
+    await player.setRepeatMode(AudioServiceRepeatMode.all);
+    await player.play();
+    await ready(1);
+
+    expect(await player.remove(last), isTrue);
+    await ready(0);
+    expect(requested, [cloudFirst.id]);
+    expect(player.trackPlayback, (trackId: cloudFirst.id, playing: true));
+    expect(store.read().tracks.single.source, fresh);
+  });
+
   test('切歌命令先执行时，旧歌曲的列表暂停不会暂停当前歌曲', () async {
     _NativePlayer();
     final store = SessionStore(':memory:');
@@ -408,8 +654,17 @@ void main() {
 
 /// 发送原生播放器的就绪和结束事件，测试实际的续播和队列逻辑。
 class _NativePlayer {
-  _NativePlayer({bool reportFirstTrackWhileLoading = false}) {
+  _NativePlayer({
+    bool reportFirstTrackWhileLoading = false,
+    bool Function(Uri)? failLoad,
+    int? failSeekAt,
+  }) {
+    Completer<Map<String, Object>>? failedSeek;
     _messenger.setMockMethodCallHandler(_main, (call) async {
+      if (call.method == 'disposePlayer') {
+        failedSeek?.complete({});
+        failedSeek = null;
+      }
       if (call.method == 'init') {
         _id = (call.arguments as Map)['id'] as String;
         final methods = MethodChannel('${_main.name}.$_id');
@@ -425,9 +680,19 @@ class _NativePlayer {
           }
           if (call.method == 'load') {
             final args = call.arguments as Map;
+            final index = args['initialIndex'] as int? ?? 0;
+            loadedIndices.add(index);
+            if (failLoad != null) {
+              final source = ((args['audioSource'] as Map)['children'] as List)[index] as Map;
+              if (failLoad(Uri.parse(source['uri'] as String))) {
+                await emit(index: index, loading: true);
+                await emit(index: index, errorCode: 0);
+                throw PlatformException(code: '0', message: 'Source error');
+              }
+            }
             if (reportFirstTrackWhileLoading) await emit(index: 0, loading: true);
             await emit(
-              index: args['initialIndex'] as int? ?? 0,
+              index: index,
               position: reportFirstTrackWhileLoading
                   ? Duration(microseconds: args['initialPosition'] as int? ?? 0)
                   : Duration.zero,
@@ -435,8 +700,16 @@ class _NativePlayer {
             return {'duration': 1000000};
           }
           if (call.method == 'seek') {
-            await emit(index: (call.arguments as Map)['index'] as int? ?? 0);
+            final index = (call.arguments as Map)['index'] as int? ?? 0;
+            if (index == failSeekAt) {
+              final pending = failedSeek = Completer<Map<String, Object>>();
+              await emit(index: index, loading: true);
+              await emit(index: index, errorCode: 0);
+              return pending.future;
+            }
+            await emit(index: index);
           }
+          if (call.method == 'concatenatingRemoveRange') removals++;
           return <String, Object>{};
         });
         return null;
@@ -451,6 +724,8 @@ class _NativePlayer {
   static const _eventPrefix = 'com.ryanheise.just_audio.events';
   final volumes = StreamController<double>.broadcast();
   final volumeWrites = <double>[];
+  final loadedIndices = <int>[];
+  int removals = 0;
   final _messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   late String _id;
@@ -459,17 +734,19 @@ class _NativePlayer {
     required int index,
     bool completed = false,
     bool loading = false,
+    int? errorCode,
     Duration position = Duration.zero,
   }) async {
     await _messenger.handlePlatformMessage(
       '$_eventPrefix.$_id',
       const StandardMethodCodec().encodeSuccessEnvelope({
-        'processingState': completed ? 4 : (loading ? 1 : 3),
+        'processingState': completed ? 4 : (loading ? 1 : (errorCode == null ? 3 : 0)),
         'currentIndex': index,
         'updateTime': DateTime.now().millisecondsSinceEpoch,
         'updatePosition': completed ? 1000000 : position.inMicroseconds,
         'bufferedPosition': 1000000,
         'duration': 1000000,
+        if (errorCode != null) ...{'errorCode': errorCode, 'errorMessage': 'Source error'},
       }),
       null,
     );

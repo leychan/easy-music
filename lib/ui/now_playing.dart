@@ -389,6 +389,7 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                                   artwork: artwork,
                                   playing: state.playing,
                                   player: player,
+                                  library: widget.library,
                                   onPickLyrics: _pickLyrics,
                                   onLoadOnlineLyrics: _loadOnlineLyrics,
                                   onToggleLyrics: toggleLyrics,
@@ -545,6 +546,7 @@ class _NowPlaying extends StatefulWidget {
     required this.artwork,
     required this.playing,
     required this.player,
+    required this.library,
     required this.onPickLyrics,
     required this.onLoadOnlineLyrics,
     required this.onToggleLyrics,
@@ -559,6 +561,7 @@ class _NowPlaying extends StatefulWidget {
   final String artwork;
   final bool playing;
   final Playback player;
+  final MusicLibrary library;
   final ValueChanged<Track> onPickLyrics;
   final ValueChanged<Track> onLoadOnlineLyrics;
   final VoidCallback onToggleLyrics;
@@ -605,6 +608,8 @@ class _NowPlayingState extends State<_NowPlaying> {
         );
         final controls = PlayerControls(
           player: widget.player,
+          library: widget.library,
+          track: track,
           stage: true,
           showStageVolume: !mobile,
         );

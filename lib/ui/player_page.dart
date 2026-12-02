@@ -82,6 +82,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     }
     _account.addListener(_accountChanged);
     unawaited(_account.checkDailyVip());
+    player.refreshTrackSource = _library.refreshQueuedTrack;
     _metadataEvents = player.playbackState.listen((_) => _loadTrackDetails());
     if (Platform.isAndroid) {
       player.isNotificationFavorite = (track) {
@@ -174,6 +175,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     if (Platform.isAndroid) player.setPlaybackUiVisible(false);
+    player.refreshTrackSource = null;
     unawaited(_metadataEvents.cancel());
     if (_notificationTracks != null) {
       unawaited(_notificationTracks?.cancel());
