@@ -4,6 +4,19 @@
 
 Easy Music 出于个人学习与技术研究目的开发，项目源码按 [MIT 许可证](LICENSE) 发布。项目与酷狗音乐及其关联方无官方关联。第三方服务及音乐、歌词、封面和商标的相关权利归各权利人所有，请在获得授权的范围内使用相应服务和内容。移植代码的原始许可见 [第三方许可声明](THIRD_PARTY_NOTICES)。
 
+## 移动版预览
+
+<p>
+  <img src="docs/screenshots/android-discover.jpg" alt="Android 发现页" width="260">
+  <img src="docs/screenshots/android-now-playing.jpg" alt="Android 正在播放页与同步歌词" width="260">
+</p>
+
+## 电脑版预览
+
+![Linux 桌面发现页](docs/screenshots/linux-discover.png)
+
+![Linux 桌面正在播放页与同步歌词](docs/screenshots/linux-now-playing.png)
+
 ## 功能
 
 | 入口 | 内容 |
