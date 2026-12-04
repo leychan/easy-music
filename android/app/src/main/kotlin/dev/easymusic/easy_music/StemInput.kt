@@ -4,6 +4,7 @@ import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.util.Log
 import java.io.BufferedOutputStream
 import java.io.File
 import java.nio.ByteBuffer
@@ -15,7 +16,17 @@ internal const val STEM_SAMPLE_RATE = 44100
 internal class StemFailure(val code: String, message: String) : Exception(message)
 
 /** 把 Android 能解码的单声道或立体声文件转为模型需要的 44.1 kHz 立体声。 */
-internal fun decodeStemInput(source: File, output: File, check: () -> Unit): IntRange {
+internal fun decodeStemInput(source: File, output: File, job: StemJob): IntRange {
+    job.check()
+    // 优先使用进程内原生解码器（Vorbis/FLAC/WAV/MP3），跳过 MediaExtractor/MediaCodec 跨进程 IPC。
+    StemNativeDecoder.decode(source, output, MAX_STEM_BYTES / 8L, job)?.let { native ->
+        Log.i(
+            "EasyMusicStems",
+            "decodeStemInput decoder=native(${native.format}) rate=${native.sampleRate} ch=${native.channels} frames=${native.frames}",
+        )
+        return 0 until native.frames
+    }
+    val check = job::check
     val extractor = MediaExtractor()
     try {
         extractor.setDataSource(source.path)
@@ -60,6 +71,7 @@ internal fun decodeStemInput(source: File, output: File, check: () -> Unit): Int
             val end = (pcm.frames - padding.toLong() * STEM_SAMPLE_RATE / rate).toInt()
                 .coerceIn(start, pcm.frames)
             if (start == end) throw StemFailure("format", "文件中没有可分离的声音。")
+            Log.i("EasyMusicStems", "decodeStemInput decoder=mediacodec($mime) rate=$rate frames=${end - start}")
             return start until end
         }
     } finally {
@@ -83,40 +95,54 @@ private fun decodePackets(
     var lastActivity = android.os.SystemClock.elapsedRealtime()
     while (true) {
         check()
-        if (!inputEnded) {
-            val index = decoder.dequeueInputBuffer(5000)
-            if (index >= 0) {
-                val buffer = checkNotNull(decoder.getInputBuffer(index))
-                buffer.clear()
-                val size = extractor.readSampleData(buffer, 0)
-                inputEnded = size < 0
-                val timestamp = if (inputEnded) 0 else extractor.sampleTime
-                val flags = if (inputEnded) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
-                decoder.queueInputBuffer(index, 0, size.coerceAtLeast(0), timestamp, flags)
-                if (!inputEnded) extractor.advance()
-                lastActivity = android.os.SystemClock.elapsedRealtime()
-            }
+        var madeProgress = false
+        while (!inputEnded) {
+            check()
+            val index = decoder.dequeueInputBuffer(0)
+            if (index < 0) break
+            madeProgress = true
+            val buffer = checkNotNull(decoder.getInputBuffer(index))
+            buffer.clear()
+            val size = extractor.readSampleData(buffer, 0)
+            inputEnded = size < 0
+            val timestamp = if (inputEnded) 0 else extractor.sampleTime
+            val flags = if (inputEnded) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
+            decoder.queueInputBuffer(index, 0, size.coerceAtLeast(0), timestamp, flags)
+            if (!inputEnded) extractor.advance()
+            lastActivity = android.os.SystemClock.elapsedRealtime()
         }
-        when (val index = decoder.dequeueOutputBuffer(info, 5000)) {
-            MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> decodedFormat = decoder.outputFormat
-            MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                if (android.os.SystemClock.elapsedRealtime() - lastActivity > 15000) {
-                    throw StemFailure("format", "解码歌曲超时。")
+        // 尽量排空当前已就绪的输出缓冲；仅在输入输出都无进展时短等，避免无谓的 5ms 空转。
+        while (true) {
+            check()
+            val timeout = if (madeProgress) 0L else 5000L
+            when (val index = decoder.dequeueOutputBuffer(info, timeout)) {
+                MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    decodedFormat = decoder.outputFormat
+                    madeProgress = true
                 }
-            }
-            else -> if (index >= 0) {
-                lastActivity = android.os.SystemClock.elapsedRealtime()
-                try {
-                    if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                        val buffer = checkNotNull(decoder.getOutputBuffer(index))
-                        buffer.position(info.offset)
-                        buffer.limit(info.offset + info.size)
-                        pcm.write(buffer, decodedFormat)
+                MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                    if (!madeProgress && android.os.SystemClock.elapsedRealtime() - lastActivity > 15000) {
+                        throw StemFailure("format", "解码歌曲超时。")
                     }
-                } finally {
-                    decoder.releaseOutputBuffer(index, false)
+                    break
                 }
-                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
+                else -> if (index >= 0) {
+                    madeProgress = true
+                    lastActivity = android.os.SystemClock.elapsedRealtime()
+                    try {
+                        if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                            val buffer = checkNotNull(decoder.getOutputBuffer(index))
+                            buffer.position(info.offset)
+                            buffer.limit(info.offset + info.size)
+                            pcm.write(buffer, decodedFormat)
+                        }
+                    } finally {
+                        decoder.releaseOutputBuffer(index, false)
+                    }
+                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
+                } else {
+                    break
+                }
             }
         }
     }
@@ -130,6 +156,7 @@ private class StemPcmWriter(private val output: BufferedOutputStream) {
     private var previousLeft = 0f
     private var previousRight = 0f
     private val bytes = ByteBuffer.allocate(64 * 1024).order(ByteOrder.LITTLE_ENDIAN)
+    private val copyBuffer = ByteArray(64 * 1024)
 
     fun write(buffer: ByteBuffer, format: MediaFormat) {
         val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
@@ -139,6 +166,16 @@ private class StemPcmWriter(private val output: BufferedOutputStream) {
             throw StemFailure("format", "分轨需要采样率固定的单声道或立体声音频。")
         }
         rate = inputRate
+        buffer.order(ByteOrder.LITTLE_ENDIAN)
+        // 常见 44.1 kHz 16-bit 立体声无需浮点重采样，直接整块写入输出流。
+        if (inputRate == STEM_SAMPLE_RATE && encoding == AudioFormat.ENCODING_PCM_16BIT) {
+            if (channels == 2) {
+                writeDirectStereo16(buffer)
+                return
+            }
+            writeDirectMono16(buffer)
+            return
+        }
         val sampleBytes = when (encoding) {
             AudioFormat.ENCODING_PCM_8BIT -> 1
             AudioFormat.ENCODING_PCM_16BIT -> 2
@@ -146,7 +183,6 @@ private class StemPcmWriter(private val output: BufferedOutputStream) {
             AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_32BIT -> 4
             else -> throw StemFailure("format", "分轨暂不支持这首歌的采样格式。")
         }
-        buffer.order(ByteOrder.LITTLE_ENDIAN)
         while (buffer.remaining() >= channels * sampleBytes) {
             val left = sample(buffer, encoding)
             val right = if (channels == 2) sample(buffer, encoding) else left
@@ -162,6 +198,45 @@ private class StemPcmWriter(private val output: BufferedOutputStream) {
             previousRight = right
             inputFrames++
         }
+    }
+
+    private fun writeDirectStereo16(buffer: ByteBuffer) {
+        val chunkFrames = buffer.remaining() / 4
+        if (chunkFrames == 0) return
+        if (frames + chunkFrames > MAX_STEM_BYTES / 8) {
+            throw StemFailure("length", "这首歌过长，超出了分轨缓存上限。")
+        }
+        if (bytes.position() > 0) flush()
+        var remaining = chunkFrames * 4
+        if (buffer.hasArray()) {
+            output.write(buffer.array(), buffer.arrayOffset() + buffer.position(), remaining)
+            buffer.position(buffer.position() + remaining)
+        } else {
+            while (remaining > 0) {
+                val step = minOf(remaining, copyBuffer.size)
+                buffer.get(copyBuffer, 0, step)
+                output.write(copyBuffer, 0, step)
+                remaining -= step
+            }
+        }
+        frames += chunkFrames
+        inputFrames += chunkFrames
+    }
+
+    private fun writeDirectMono16(buffer: ByteBuffer) {
+        val chunkFrames = buffer.remaining() / 2
+        if (chunkFrames == 0) return
+        if (frames + chunkFrames > MAX_STEM_BYTES / 8) {
+            throw StemFailure("length", "这首歌过长，超出了分轨缓存上限。")
+        }
+        repeat(chunkFrames) {
+            val mono = buffer.short
+            bytes.putShort(mono)
+            bytes.putShort(mono)
+            if (!bytes.hasRemaining()) flush()
+        }
+        frames += chunkFrames
+        inputFrames += chunkFrames
     }
 
     fun finish() {

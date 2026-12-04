@@ -23,9 +23,9 @@ class StemMixButton extends StatelessWidget {
       builder: (context, _) => IconButton(
         tooltip: '人声 / 伴奏',
         isSelected: mixer.trackId == track.id,
-        icon: const Icon(Icons.tune_rounded),
+        icon: const Icon(Icons.mic_none_rounded),
         selectedIcon: Icon(
-          Icons.tune_rounded,
+          Icons.mic_rounded,
           color: Theme.of(context).colorScheme.primary,
         ),
         onPressed: () => showDiffuseMenuSheet<void>(

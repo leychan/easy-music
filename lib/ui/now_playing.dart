@@ -21,6 +21,7 @@ import 'lyrics_display.dart';
 import 'music_toast.dart';
 import 'playback_options.dart';
 import 'player_controls.dart';
+import 'queue_panel.dart';
 import 'share_actions.dart';
 import 'stem_mix_panel.dart';
 import 'workspace_page.dart';
@@ -281,9 +282,13 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                                 : null,
                             onPressed: track == null ? null : toggleLyrics,
                           ),
-                          PlaybackModeButton(player: player, mode: state.repeatMode),
+                          PlaybackModeButton(
+                            player: player,
+                            mode: state.repeatMode,
+                            shuffleMode: state.shuffleMode,
+                          ),
                           PlaybackSpeedButton(player: player, speed: state.speed),
-                          optionsOnLeft ? quality : Flexible(child: quality),
+                          quality,
                           FavoriteButton.track(library: widget.library, track: track),
                           if (track != null && player.stemMixer != null)
                             ValueListenableBuilder(
@@ -292,6 +297,14 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                                   ? StemMixButton(player: player, track: track)
                                   : const SizedBox.shrink(),
                             ),
+                          IconButton(
+                            tooltip: '播放队列',
+                            icon: const Icon(Icons.queue_music_rounded),
+                            onPressed: () => showPlaybackQueueSheet(
+                              context,
+                              player: player,
+                            ),
+                          ),
                         ];
                         final optionBar = optionsOnLeft
                             ? Wrap(
@@ -301,9 +314,13 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                               )
                             : Padding(
                                 padding: const EdgeInsets.only(bottom: 4),
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: options,
+                                // 极窄屏幕同时显示全部按钮时整体轻微缩放，避免底部工具栏溢出。
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: options,
+                                  ),
                                 ),
                               );
                         return Column(

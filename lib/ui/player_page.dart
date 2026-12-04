@@ -19,20 +19,18 @@ import '../player/track.dart';
 import 'app_background.dart';
 import 'app_dialog.dart';
 import 'appearance.dart';
-import 'cover.dart';
 import 'desktop_workspace.dart';
 import 'diffuse_menu.dart';
 import 'discover_page.dart';
 import 'external_actions.dart';
-import 'glass_surface.dart';
 import 'glass_tabs.dart';
 import 'mini_player_bar.dart';
 import 'music_toast.dart';
 import 'my_page.dart';
 import 'now_playing.dart';
 import 'player_controls.dart';
+import 'queue_panel.dart';
 import 'search_page.dart';
-import 'workspace_page.dart';
 
 enum _DesktopAction { mini, lyrics }
 
@@ -472,13 +470,12 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     ),
   );
 
-  Widget _queuePanel({VoidCallback? onOpenPlayer, int locateRequest = 0}) => _QueuePanel(
+  Widget _queuePanel({VoidCallback? onOpenPlayer, int locateRequest = 0}) => PlaybackQueuePanel(
     player: player,
     locateRequest: locateRequest,
     onSelect: (context, track) => _selectQueueTrack(context, track, onOpenPlayer),
     onRemove: _remove,
     onAddAudio: _pickAudio,
-    onAddLink: _addLink,
   );
 
   Future<void> _selectQueueTrack(BuildContext context, Track track, VoidCallback? onOpenPlayer) async {
@@ -819,199 +816,4 @@ class _LinkDialogState extends State<_LinkDialog> {
       FilledButton(onPressed: _submit, child: const Text('添加')),
     ],
   );
-}
-
-class _QueuePanel extends StatefulWidget {
-  const _QueuePanel({
-    required this.player,
-    required this.locateRequest,
-    required this.onSelect,
-    required this.onRemove,
-    required this.onAddAudio,
-    required this.onAddLink,
-  });
-
-  final Playback player;
-  final int locateRequest;
-  final Future<void> Function(BuildContext, Track) onSelect;
-  final Future<void> Function(Track) onRemove;
-  final VoidCallback onAddAudio;
-  final VoidCallback onAddLink;
-
-  @override
-  State<_QueuePanel> createState() => _QueuePanelState();
-}
-
-class _QueuePanelState extends State<_QueuePanel> {
-  static const _tilePadding = EdgeInsets.symmetric(horizontal: 8, vertical: 2);
-  final _scroll = ScrollController();
-  final _prototypeKey = GlobalKey();
-
-  @override
-  void initState() {
-    super.initState();
-    _locateCurrentTrack();
-  }
-
-  @override
-  void didUpdateWidget(covariant _QueuePanel oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.locateRequest != oldWidget.locateRequest) _locateCurrentTrack();
-  }
-
-  void _locateCurrentTrack() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scroll.hasClients) return;
-      final player = widget.player;
-      final index = player.playbackState.value.queueIndex;
-      if (index == null || index < 0 || index >= player.tracks.value.length) return;
-      final rowHeight = _prototypeKey.currentContext?.size?.height;
-      if (rowHeight == null) return;
-
-      // 列表只构建可见附近的歌曲，用实际测量的行高直接定位远处的歌曲。
-      final position = _scroll.position;
-      final centered = (index + 0.5) * rowHeight - position.viewportDimension / 2;
-      final offset = centered.clamp(position.minScrollExtent, position.maxScrollExtent);
-      if (offset != position.pixels) _scroll.jumpTo(offset);
-    });
-  }
-
-  @override
-  void dispose() {
-    _scroll.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final player = widget.player;
-    final theme = Theme.of(context);
-    return ValueListenableBuilder(
-      valueListenable: player.tracks,
-      builder: (context, tracks, _) => StreamBuilder<int?>(
-        stream: player.queueIndexStream,
-        initialData: player.playbackState.value.queueIndex,
-        builder: (context, snapshot) {
-          final current = snapshot.data;
-          if (tracks.isEmpty) {
-            return Padding(
-              padding: pageScrollPadding(context, EdgeInsets.zero),
-              child: EmptyHint(
-                icon: Icons.queue_music_rounded,
-                title: '播放队列为空',
-                message: '去「发现」播一首，或添加本地音乐。',
-                action: FilledButton.tonalIcon(
-                  onPressed: widget.onAddAudio,
-                  icon: const Icon(Icons.add_rounded),
-                  label: const Text('添加本地音乐'),
-                ),
-              ),
-            );
-          }
-          return Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
-                child: WorkspaceHeading(
-                  title: const Text('播放队列'),
-                  actions: [
-                    Text('${tracks.length} 首', style: theme.textTheme.labelMedium),
-                    IconButton(
-                      tooltip: '清空队列',
-                      icon: const Icon(Icons.playlist_remove_rounded),
-                      onPressed: () => runPlayerAction(context, player.clearQueue),
-                    ),
-                  ],
-                ),
-              ),
-              Expanded(
-                child: Scrollbar(
-                  controller: _scroll,
-                  child: ReorderableListView.builder(
-                    scrollController: _scroll,
-                    buildDefaultDragHandles: false,
-                    padding: pageScrollPadding(context, const EdgeInsets.fromLTRB(10, 0, 10, 12)),
-                    prototypeItem: ListTile(
-                      key: _prototypeKey,
-                      contentPadding: _tilePadding,
-                      title: const Text('歌曲', maxLines: 1),
-                      subtitle: const Text('歌手', maxLines: 1),
-                    ),
-                    itemCount: tracks.length,
-                    onReorderItem: (from, to) => runPlayerAction(
-                      context,
-                      () => player.moveTrack(tracks[from].id, tracks[to].id),
-                    ),
-                    itemBuilder: (_, index) {
-                      final track = tracks[index];
-                      final selected = index == current;
-                      final radius = BorderRadius.circular(12);
-                      final tile = Material(
-                        type: MaterialType.transparency,
-                        child: ListTile(
-                          selected: selected,
-                          selectedColor: theme.colorScheme.onPrimaryContainer,
-                          selectedTileColor: Colors.transparent,
-                          shape: RoundedRectangleBorder(borderRadius: radius),
-                          contentPadding: _tilePadding,
-                          leading: Cover.thumbnail(
-                            url: track.artUri?.toString() ?? '',
-                            size: 44,
-                            radius: 8,
-                            icon: track.isLocal
-                                ? Icons.music_note_rounded
-                                : Icons.link_rounded,
-                          ),
-                          title: Text(
-                            track.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          subtitle: Text(
-                            track.artist.isEmpty
-                                ? (track.isLocal ? '本地文件' : track.source.host)
-                                : track.artist,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          onTap: () => widget.onSelect(context, track),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              IconButton(
-                                tooltip: '从队列移除',
-                                icon: const Icon(Icons.close_rounded),
-                                onPressed: () => widget.onRemove(track),
-                              ),
-                              if (tracks.length > 1)
-                                ReorderableDragStartListener(
-                                  index: index,
-                                  child: const Tooltip(
-                                    message: '拖动排序',
-                                    child: SizedBox.square(
-                                      dimension: 40,
-                                      child: Icon(Icons.drag_handle_rounded),
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                      );
-                      return GlassHighlight(
-                        key: ValueKey(track.id),
-                        radius: radius,
-                        enabled: selected,
-                        child: tile,
-                      );
-                    },
-                  ),
-                ),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-  }
 }

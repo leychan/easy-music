@@ -89,6 +89,12 @@ android {
             proguardFiles("proguard-rules.pro")
         }
     }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
+    }
 }
 
 // 只拦截发布构建，避免配置不完整时生成未签名产物。Debug 仍可正常构建。

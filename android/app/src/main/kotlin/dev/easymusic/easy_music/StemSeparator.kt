@@ -2,10 +2,13 @@ package dev.easymusic.easy_music
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtSession
+import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.util.Log
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -26,13 +29,13 @@ private val MODELS = listOf(
 )
 
 internal class StemJob(val id: Long) {
-    private val cancelled = AtomicBoolean(false)
+    internal val cancelledFlag = AtomicBoolean(false)
 
     private var inference: OrtSession.RunOptions? = null
 
     @Synchronized
     fun cancel() {
-        cancelled.set(true)
+        cancelledFlag.set(true)
         runCatching { inference?.setTerminate(true) }
     }
 
@@ -52,7 +55,7 @@ internal class StemJob(val id: Long) {
     }
 
     fun check() {
-        if (cancelled.get() || Thread.currentThread().isInterrupted) throw CancellationException()
+        if (cancelledFlag.get() || Thread.currentThread().isInterrupted) throw CancellationException()
     }
 }
 
@@ -98,6 +101,7 @@ internal class StemSeparator(private val context: Context) {
         playingFile: () -> File?,
         progress: (String, Double?) -> Unit,
     ): File {
+        val totalStartMs = SystemClock.elapsedRealtime()
         cache.mkdirs()
         val reference = reference(source, cacheKey)
         cachedWave(reference)?.let {
@@ -105,13 +109,23 @@ internal class StemSeparator(private val context: Context) {
             it.setLastModified(System.currentTimeMillis())
             return it
         }
-        val snapshot = File.createTempFile("stem-input-", ".audio", cache)
+        val localSource = if (source.scheme == "file") {
+            source.path?.let(::File)?.takeIf { it.isFile && it.canRead() }
+        } else null
+        val snapshot = if (localSource == null) File.createTempFile("stem-input-", ".audio", cache) else null
         try {
             progress("reading", null)
+            val readStartMs = SystemClock.elapsedRealtime()
             val digest = MessageDigest.getInstance("SHA-256")
-            DigestOutputStream(snapshot.outputStream().buffered(), digest).use { output ->
-                readSource(source, output, job) { progress("sourceDownload", it) }
+            if (localSource != null) {
+                // 本地 file:// 歌曲直接算哈希和解码，避免把几十 MB 无损文件完整复制一遍。
+                digestFile(localSource, digest, job)
+            } else {
+                DigestOutputStream(checkNotNull(snapshot).outputStream().buffered(), digest).use { output ->
+                    readSource(source, output, job) { progress("sourceDownload", it) }
+                }
             }
+            val readMs = SystemClock.elapsedRealtime() - readStartMs
             val key = digest.digest().toHex()
             val output = File(cache, "$key.wav")
             if (validWave(output)) {
@@ -125,13 +139,17 @@ internal class StemSeparator(private val context: Context) {
             val partial = File.createTempFile("stem-mixed-", ".part", cache)
             try {
                 progress("decoding", null)
-                val frames = decodeStemInput(snapshot, decoded, job::check)
-                snapshot.delete()
+                val decodeStartMs = SystemClock.elapsedRealtime()
+                val decodeSource = localSource ?: checkNotNull(snapshot)
+                val frames = decodeStemInput(decodeSource, decoded, job)
+                val decodeMs = SystemClock.elapsedRealtime() - decodeStartMs
+                snapshot?.delete()
                 val bytes = (frames.last - frames.first + 1L) * 8 + 44
                 trim(bytes, playingFile())
                 if (cache.usableSpace < bytes + 4 * 1024 * 1024) {
                     throw StemFailure("storage", "可用空间不足，无法保存分轨。")
                 }
+                val modelStartMs = SystemClock.elapsedRealtime()
                 var downloaded = 0L
                 val totalModelBytes = MODELS.sumOf { it.bytes }
                 val (vocals, accompaniment) = MODELS.map { model ->
@@ -142,20 +160,57 @@ internal class StemSeparator(private val context: Context) {
                     downloaded += model.bytes
                     file
                 }
-                writeStems(vocals, accompaniment, decoded, frames, partial, job, progress)
+                val modelMs = SystemClock.elapsedRealtime() - modelStartMs
+                val separateStartMs = SystemClock.elapsedRealtime()
+                writeStems(vocals, accompaniment, decoded, frames, partial, job, isLowMemoryDevice(), progress)
+                val separateMs = SystemClock.elapsedRealtime() - separateStartMs
                 job.check()
                 if (partial.length() != bytes || !partial.renameTo(output)) {
                     throw StemFailure("storage", "无法保存分轨文件。")
                 }
                 remember(reference, output)
+                val totalMs = SystemClock.elapsedRealtime() - totalStartMs
+                Log.i(
+                    "EasyMusicStems",
+                    "prepare read=${readMs}ms decode=${decodeMs}ms model=${modelMs}ms " +
+                        "separate=${separateMs}ms total=${totalMs}ms",
+                )
                 return output
             } finally {
                 decoded.delete()
                 partial.delete()
             }
         } finally {
-            snapshot.delete()
+            snapshot?.delete()
         }
+    }
+
+    private fun digestFile(file: File, digest: MessageDigest, job: StemJob) {
+        if (file.length() > MAX_STEM_BYTES) {
+            throw StemFailure("length", "源文件过大，无法分轨。")
+        }
+        val buffer = ByteArray(128 * 1024)
+        var total = 0L
+        file.inputStream().use { input ->
+            while (true) {
+                job.check()
+                val count = input.read(buffer)
+                if (count < 0) break
+                total += count
+                if (total > MAX_STEM_BYTES) {
+                    throw StemFailure("length", "源文件过大，无法分轨。")
+                }
+                digest.update(buffer, 0, count)
+            }
+        }
+    }
+
+    private fun isLowMemoryDevice(): Boolean {
+        val manager = context.getSystemService(ActivityManager::class.java) ?: return false
+        if (manager.isLowRamDevice) return true
+        val info = ActivityManager.MemoryInfo()
+        manager.getMemoryInfo(info)
+        return info.totalMem in 1 until 3L * 1024 * 1024 * 1024
     }
 
     private fun readSource(source: Uri, output: OutputStream, job: StemJob, progress: (Double?) -> Unit) {

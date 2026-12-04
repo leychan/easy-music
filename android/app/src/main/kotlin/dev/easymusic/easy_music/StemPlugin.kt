@@ -268,7 +268,8 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
             var lastStage: String? = null
             var lastSent = 0L
             try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                // 使用略低于默认而非 BACKGROUND 的优先级：既不抢占 UI 和音频线程，又避免大小核调度把推理压到小核上。
+                Process.setThreadPriority(Process.THREAD_PRIORITY_LESS_FAVORABLE)
                 val file = separator.prepare(uri, cacheKey, request, { playingFile }) { stage, fraction ->
                     val now = SystemClock.elapsedRealtime()
                     if (stage != lastStage || now - lastSent >= 200 || fraction == 1.0) {

@@ -1120,14 +1120,23 @@ class Playback extends BaseAudioHandler {
       _commands.synchronized(() => _setRepeatMode(repeatMode));
 
   /// 在队列中读取模式，连续点击时每次都从最新状态切换。
-  Future<void> cycleRepeatMode() => _commands.synchronized(() {
-    final next = switch (_repeatMode) {
-      AudioServiceRepeatMode.none => AudioServiceRepeatMode.all,
-      AudioServiceRepeatMode.all || AudioServiceRepeatMode.group =>
-        AudioServiceRepeatMode.one,
-      AudioServiceRepeatMode.one => AudioServiceRepeatMode.none,
-    };
-    return _setRepeatMode(next);
+  /// 切换顺序：顺序播放 -> 列表循环 -> 单曲循环 -> 随机播放 -> 顺序播放。
+  Future<void> cycleRepeatMode() => _commands.synchronized(() async {
+    if (_originalQueueOrder != null) {
+      await _setShuffleMode(AudioServiceShuffleMode.none);
+      await _setRepeatMode(AudioServiceRepeatMode.none);
+      return;
+    }
+    switch (_repeatMode) {
+      case AudioServiceRepeatMode.none:
+        await _setRepeatMode(AudioServiceRepeatMode.all);
+      case AudioServiceRepeatMode.all || AudioServiceRepeatMode.group:
+        await _setRepeatMode(AudioServiceRepeatMode.one);
+      case AudioServiceRepeatMode.one:
+        await _setShuffleMode(AudioServiceShuffleMode.all);
+        // 随机播放需要退出单曲循环，使用列表循环保证打乱后的队列可以连续循环播放。
+        await _setRepeatMode(AudioServiceRepeatMode.all);
+    }
   });
 
   Future<void> _setRepeatMode(AudioServiceRepeatMode mode) async {
@@ -1140,51 +1149,106 @@ class Playback extends BaseAudioHandler {
 
   @override
   Future<void> setShuffleMode(AudioServiceShuffleMode shuffleMode) =>
-      _commands.synchronized(() async {
-        final enabled = shuffleMode != AudioServiceShuffleMode.none;
-        final previousOrder = _originalQueueOrder;
-        if (enabled == (previousOrder != null)) return;
+      _commands.synchronized(() => _setShuffleMode(shuffleMode));
 
-        final old = tracks.value;
-        final selected = old.elementAtOrNull(index);
-        final savedPosition = position;
-        final wasPlaying = playbackState.value.playing;
-        final List<Track> updated;
-        if (enabled) {
-          _originalQueueOrder = old.map((track) => track.id).toList();
-          final shuffled = old.where((track) => track.id != selected?.id).toList()
-            ..shuffle();
-          updated = [?selected, ...shuffled];
+  Future<void> _setShuffleMode(AudioServiceShuffleMode shuffleMode) async {
+    final enabled = shuffleMode != AudioServiceShuffleMode.none;
+    final previousOrder = _originalQueueOrder;
+    if (enabled == (previousOrder != null)) return;
+
+    final old = tracks.value;
+    final selected = old.elementAtOrNull(index);
+    final savedPosition = position;
+    final wasPlaying = playbackState.value.playing;
+    final List<Track> updated;
+    if (enabled) {
+      _originalQueueOrder = old.map((track) => track.id).toList();
+      final shuffled = old.where((track) => track.id != selected?.id).toList()
+        ..shuffle();
+      updated = [?selected, ...shuffled];
+    } else {
+      _originalQueueOrder = null;
+      final byId = {for (final track in old) track.id: track};
+      updated = [
+        for (final id in previousOrder!) ?byId.remove(id),
+        ...byId.values,
+      ];
+    }
+    if (listEquals(updated, old)) {
+      _queueDirty = true;
+      saveProgress();
+      _publish();
+      return;
+    }
+    final slot = updated.indexWhere((track) => track.id == selected?.id);
+    final currentIndex = _originalIndex;
+    final keepCurrent =
+        selected != null &&
+        currentIndex >= 0 &&
+        currentIndex < old.length &&
+        old[currentIndex].id == selected.id &&
+        _player.processingState != audio.ProcessingState.idle &&
+        _player.processingState != audio.ProcessingState.completed;
+    try {
+      // 随机顺序交给现有队列自动播放，避免 Linux 原生随机打乱逻辑索引。
+      // 播放或暂停在曲目中间时就地调整前后队列，不停止当前音源以免切模式卡顿。
+      await _changeQueue(updated, () async {
+        _selectedIndex = slot < 0 ? 0 : slot;
+        if (keepCurrent) {
+          if (currentIndex + 1 < old.length) {
+            await _player.removeAudioSourceRange(currentIndex + 1, old.length);
+          }
+          if (currentIndex > 0) {
+            await _player.removeAudioSourceRange(0, currentIndex);
+          }
+          if (Platform.isAndroid) {
+            if (_selectedIndex > 0) {
+              await _player.insertAudioSources(
+                0,
+                [for (var i = 0; i < _selectedIndex; i++) _audioSource(updated[i])],
+              );
+            }
+            if (_selectedIndex + 1 < updated.length) {
+              await _player.addAudioSources(
+                [for (var i = _selectedIndex + 1; i < updated.length; i++) _audioSource(updated[i])],
+              );
+            }
+          } else {
+            // Linux 后端批量插入或向前插入会越界，逐首追加后再把当前曲目移到目标位置。
+            for (var i = 0; i < _selectedIndex; i++) {
+              await _player.addAudioSource(_audioSource(updated[i]));
+            }
+            if (_selectedIndex > 0) {
+              await _player.moveAudioSource(0, _selectedIndex);
+            }
+            for (var i = _selectedIndex + 1; i < updated.length; i++) {
+              await _player.addAudioSource(_audioSource(updated[i]));
+            }
+          }
+          if (_player.currentIndex != _selectedIndex) {
+            await _player.currentIndexStream
+                .where((index) => index == _selectedIndex)
+                .timeout(const Duration(seconds: 2))
+                .first;
+          }
         } else {
-          _originalQueueOrder = null;
-          final byId = {for (final track in old) track.id: track};
-          updated = [
-            for (final id in previousOrder!) ?byId.remove(id),
-            ...byId.values,
-          ];
+          await _player.stop();
+          _savedPosition = savedPosition;
+          await _setSources(
+            updated,
+            _selectedIndex,
+            savedPosition,
+            preload: wasPlaying && _mixPlayback == null,
+          );
         }
-        if (listEquals(updated, old)) {
-          _queueDirty = true;
-          saveProgress();
-          _publish();
-          return;
-        }
-        final slot = updated.indexWhere((track) => track.id == selected?.id);
-        try {
-          // 随机顺序交给现有队列自动播放，避免 Linux 原生随机打乱逻辑索引。
-          await _changeQueue(updated, () async {
-            await _player.stop();
-            _selectedIndex = slot < 0 ? 0 : slot;
-            _savedPosition = savedPosition;
-            await _setSources(updated, _selectedIndex, savedPosition, preload: wasPlaying && _mixPlayback == null);
-          }, minimumPosition: savedPosition);
-        } catch (_) {
-          _originalQueueOrder = previousOrder;
-          _publish();
-          rethrow;
-        }
-        if (wasPlaying && _mixPlayback == null) await _start();
-      });
+      }, minimumPosition: savedPosition);
+    } catch (_) {
+      _originalQueueOrder = previousOrder;
+      _publish();
+      rethrow;
+    }
+    if (!keepCurrent && wasPlaying && _mixPlayback == null) await _start();
+  }
 
   @override
   Future<void> setSpeed(double speed) => _commands.synchronized(() async {

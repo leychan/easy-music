@@ -28,3 +28,11 @@ Android downloads the sherpa-onnx exports from https://huggingface.co/csukuangfj
 
 ONNX Runtime and Spleeter are provided under the MIT License printed above.
 ONNX Runtime dependency notices: https://github.com/microsoft/onnxruntime/blob/main/ThirdPartyNotices.txt
+
+miniaudio (https://github.com/mackron/miniaudio)
+Copyright (c) David Reid
+Dual-licensed under Public Domain (Unlicense) and MIT-0.
+
+stb_vorbis (https://github.com/nothings/stb)
+Copyright (c) Sean Barrett
+Dual-licensed under Public Domain (Unlicense) and MIT License.

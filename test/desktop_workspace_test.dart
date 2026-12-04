@@ -1677,13 +1677,26 @@ void main() {
     for (final (current, next) in const [
       ('顺序播放', '列表循环'),
       ('列表循环', '单曲循环'),
-      ('单曲循环', '顺序播放'),
+      ('单曲循环', '随机播放'),
+      ('随机播放', '顺序播放'),
     ]) {
       await tester.tap(find.byTooltip(current));
       await tester.pumpAndSettle();
       expect(find.byTooltip(next), findsOneWidget);
       expect(find.text(next), findsNothing);
     }
+
+    final queueButton = find.byTooltip('播放队列');
+    expect(queueButton.hitTestable(), findsOneWidget);
+    expect(tester.getCenter(queueButton).dy, closeTo(favoriteRect.center.dy, 1));
+    await tester.tap(queueButton);
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsOneWidget);
+    expect(find.text('播放队列'), findsOneWidget);
+    expect(find.text('1 首'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsNothing);
 
     await tester.drag(lyrics, const Offset(0, -160));
     await tester.pumpAndSettle();

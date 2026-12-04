@@ -243,6 +243,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(entry.hitTestable(), findsOneWidget);
+    expect(find.descendant(of: entry, matching: find.byIcon(Icons.mic_none_rounded)), findsOneWidget);
     expect(find.text('人声 / 伴奏'), findsNothing);
     expect(
       tester.getCenter(entry).dy,
@@ -302,6 +303,7 @@ void main() {
     expect(player.stemMixer.vocals, 0.3);
     Navigator.of(tester.element(find.byType(BottomSheet))).pop();
     await tester.pumpAndSettle();
+    expect(find.descendant(of: entry, matching: find.byIcon(Icons.mic_rounded)), findsOneWidget);
 
     await openSettings();
     await tester.tap(experiment);
@@ -322,6 +324,48 @@ void main() {
     navigator.pop();
     await tester.pumpAndSettle();
     expect(entry, findsNothing);
+  });
+
+  testWidgets('播放页底部队列按钮弹出浮层，支持切歌和移除', (tester) async {
+    tester.view
+      ..physicalSize = const Size(390, 760)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final store = SessionStore(':memory:');
+    final account = Account();
+    addTearDown(store.close);
+    addTearDown(account.dispose);
+    final player = _TestPlayer(store);
+    final library = _TestLibrary(account);
+    addTearDown(library.dispose);
+    await player.addTracks([
+      Track(id: 'q1', title: '队列第一首', artist: '歌手甲', source: Uri.file('/music/q1.mp3')),
+      Track(id: 'q2', title: '队列第二首', artist: '歌手乙', source: Uri.file('/music/q2.mp3')),
+    ]);
+
+    await tester.pumpWidget(MaterialApp(
+      theme: ThemeData(platform: TargetPlatform.android),
+      home: NowPlayingPage(player: player, library: library),
+    ));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('播放队列'));
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsOneWidget);
+    expect(find.text('播放队列'), findsOneWidget);
+    expect(find.text('2 首'), findsOneWidget);
+    expect(find.text('队列第二首'), findsOneWidget);
+
+    await tester.tap(find.text('队列第二首'));
+    await tester.pumpAndSettle();
+    expect(player.playbackState.value.queueIndex, 1);
+
+    await tester.tap(find.byTooltip('从队列移除').first);
+    await tester.pumpAndSettle();
+    expect(player.tracks.value.map((track) => track.id), ['q2']);
+    expect(player.playbackState.value.queueIndex, 0);
+    expect(find.text('1 首'), findsOneWidget);
   });
 
   testWidgets('播放页的歌名和歌手名均可打开歌手页，播放图标可播放整份列表', (tester) async {
@@ -1471,6 +1515,31 @@ class _TestPlayer extends Playback {
 
   @override
   Future<void> pause() async => playbackState.add(playbackState.value.copyWith(playing: false));
+
+  @override
+  Future<void> skipToQueueItem(int index) async {
+    if (index < 0 || index >= tracks.value.length) return;
+    _publishTracks(tracks.value, tracks.value[index].id);
+  }
+
+  @override
+  Future<bool> remove(Track track) async {
+    final old = tracks.value;
+    final slot = old.indexWhere((item) => item.id == track.id);
+    if (slot < 0) return false;
+    final remaining = [...old]..removeAt(slot);
+    final current = playbackState.value.queueIndex;
+    if (remaining.isEmpty) {
+      tracks.value = const [];
+      playbackState.add(PlaybackState(processingState: AudioProcessingState.idle));
+      return true;
+    }
+    final nextIndex = current == null
+        ? 0
+        : (current > slot ? current - 1 : current.clamp(0, remaining.length - 1));
+    _publishTracks(remaining, remaining[nextIndex].id);
+    return true;
+  }
 
   @override
   Future<void> pauseTrack(String trackId) async {

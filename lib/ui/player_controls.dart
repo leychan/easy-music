@@ -178,6 +178,7 @@ class PlayerControls extends StatelessWidget {
                       PlaybackModeButton(
                         player: player,
                         mode: state.repeatMode,
+                        shuffleMode: state.shuffleMode,
                       ),
                       IconButton(
                         tooltip:
@@ -232,19 +233,27 @@ class PlayerControls extends StatelessWidget {
 
 /// 图标和提示文字反映当前模式，点击直接切换。
 class PlaybackModeButton extends StatelessWidget {
-  const PlaybackModeButton({super.key, required this.player, required this.mode});
+  const PlaybackModeButton({
+    super.key,
+    required this.player,
+    required this.mode,
+    this.shuffleMode = AudioServiceShuffleMode.none,
+  });
 
   final Playback player;
   final AudioServiceRepeatMode mode;
+  final AudioServiceShuffleMode shuffleMode;
 
   @override
   Widget build(BuildContext context) {
-    final (icon, label) = switch (mode) {
-      AudioServiceRepeatMode.none => (Icons.playlist_play_rounded, '顺序播放'),
-      AudioServiceRepeatMode.all || AudioServiceRepeatMode.group =>
-        (Icons.repeat_rounded, '列表循环'),
-      AudioServiceRepeatMode.one => (Icons.repeat_one_rounded, '单曲循环'),
-    };
+    final (icon, label) = shuffleMode != AudioServiceShuffleMode.none
+        ? (Icons.shuffle_rounded, '随机播放')
+        : switch (mode) {
+            AudioServiceRepeatMode.none => (Icons.playlist_play_rounded, '顺序播放'),
+            AudioServiceRepeatMode.all || AudioServiceRepeatMode.group =>
+              (Icons.repeat_rounded, '列表循环'),
+            AudioServiceRepeatMode.one => (Icons.repeat_one_rounded, '单曲循环'),
+          };
     return IconButton(
       tooltip: label,
       icon: Icon(icon),

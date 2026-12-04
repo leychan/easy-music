@@ -266,6 +266,46 @@ void main() {
     expect(player.mediaItem.value?.id, 'new');
   });
 
+  test('播放顺序依次切换顺序播放、列表循环、单曲循环、随机播放并恢复原顺序，且不中断播放', () async {
+    final native = _NativePlayer();
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final player = Playback(store);
+    addTearDown(player.clearQueue);
+    await player.addTracks(['a', 'b', 'c', 'd'].map(track).toList());
+    await player.skipToQueueItem(1);
+    await player.playbackState.firstWhere(
+      (state) => state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    final loadsBeforeCycle = native.loadedIndices.length;
+    final stopsBeforeCycle = native.stops;
+    expect(player.playbackState.value.playing, isTrue);
+    expect(player.playbackState.value.repeatMode, AudioServiceRepeatMode.none);
+    expect(player.playbackState.value.shuffleMode, AudioServiceShuffleMode.none);
+
+    await player.cycleRepeatMode();
+    expect(player.playbackState.value.repeatMode, AudioServiceRepeatMode.all);
+    expect(player.playbackState.value.shuffleMode, AudioServiceShuffleMode.none);
+
+    await player.cycleRepeatMode();
+    expect(player.playbackState.value.repeatMode, AudioServiceRepeatMode.one);
+    expect(player.playbackState.value.shuffleMode, AudioServiceShuffleMode.none);
+
+    await player.cycleRepeatMode();
+    expect(player.playbackState.value.shuffleMode, AudioServiceShuffleMode.all);
+    expect(player.playbackState.value.repeatMode, AudioServiceRepeatMode.all);
+    expect(player.tracks.value[player.index].id, 'b');
+
+    await player.cycleRepeatMode();
+    expect(player.playbackState.value.shuffleMode, AudioServiceShuffleMode.none);
+    expect(player.playbackState.value.repeatMode, AudioServiceRepeatMode.none);
+    expect(player.tracks.value.map((item) => item.id), ['a', 'b', 'c', 'd']);
+    expect(player.tracks.value[player.index].id, 'b');
+    expect(player.playbackState.value.playing, isTrue);
+    expect(native.loadedIndices.length, loadsBeforeCycle);
+    expect(native.stops, stopsBeforeCycle);
+  });
+
   test('整单播放先开播，追加时保持选曲，清空会取消剩余批次', () async {
     _NativePlayer();
     final store = SessionStore(':memory:');
@@ -709,7 +749,40 @@ class _NativePlayer {
             }
             await emit(index: index);
           }
-          if (call.method == 'concatenatingRemoveRange') removals++;
+          if (call.method == 'concatenatingRemoveRange') {
+            removals++;
+            final args = call.arguments as Map;
+            final start = args['startIndex'] as int;
+            final end = args['endIndex'] as int;
+            if (end <= _currentIndex) {
+              await emit(index: _currentIndex - (end - start), position: _currentPosition);
+            }
+          }
+          if (call.method == 'concatenatingInsertAll') {
+            final args = call.arguments as Map;
+            final at = args['index'] as int;
+            final count = (args['children'] as List).length;
+            if (at <= _currentIndex && count > 0) {
+              await emit(index: _currentIndex + count, position: _currentPosition);
+            }
+          }
+          if (call.method == 'concatenatingMove') {
+            final args = call.arguments as Map;
+            final from = args['currentIndex'] as int;
+            final to = args['newIndex'] as int;
+            var next = _currentIndex;
+            if (_currentIndex == from) {
+              next = to;
+            } else if (from < _currentIndex && to >= _currentIndex) {
+              next = _currentIndex - 1;
+            } else if (from > _currentIndex && to <= _currentIndex) {
+              next = _currentIndex + 1;
+            }
+            if (next != _currentIndex) {
+              await emit(index: next, position: _currentPosition);
+            }
+          }
+          if (call.method == 'stop') stops++;
           return <String, Object>{};
         });
         return null;
@@ -726,6 +799,9 @@ class _NativePlayer {
   final volumeWrites = <double>[];
   final loadedIndices = <int>[];
   int removals = 0;
+  int stops = 0;
+  int _currentIndex = 0;
+  Duration _currentPosition = Duration.zero;
   final _messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   late String _id;
@@ -737,6 +813,8 @@ class _NativePlayer {
     int? errorCode,
     Duration position = Duration.zero,
   }) async {
+    _currentIndex = index;
+    _currentPosition = completed ? const Duration(seconds: 1) : position;
     await _messenger.handlePlatformMessage(
       '$_eventPrefix.$_id',
       const StandardMethodCodec().encodeSuccessEnvelope({
