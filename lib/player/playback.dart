@@ -352,7 +352,12 @@ class Playback extends BaseAudioHandler {
   Future<void> enableStemMix(Track track) async {
     final mixer = stemMixer;
     if (mixer == null || !canMixStems(track) || !_isOriginalTrack(track)) return;
-    if (mixer.active) return;
+    if (mixer.active) {
+      await _commands.synchronized(() async {
+        if (mixer.trackId == track.id) await mixer.setMixEnabled(true);
+      });
+      return;
+    }
     final selection = _stemSelection;
     final request = mixer.begin();
     if (request == null) return;
@@ -394,11 +399,10 @@ class Playback extends BaseAudioHandler {
   ) async {
     final previous = _updatingQueue;
     _updatingQueue = true;
-    var pausedOriginal = false;
     var wasPlaying = false;
     try {
       await mixer.load(
-        request: request, sourceTrackId: track.id, path: path, position: Duration.zero,
+        request: request, sourceTrackId: track.id, path: path, position: _originalPosition,
         volume: volume, speed: _player.speed, repeatOne: _player.loopMode == audio.LoopMode.one,
       );
       // 准备双轨时原播放器可能已自然播到下一首。
@@ -408,21 +412,54 @@ class Playback extends BaseAudioHandler {
       }
       _cancelFade();
       final completed = _player.processingState == audio.ProcessingState.completed;
+      final speed = _player.speed;
+      final end = _player.duration;
       wasPlaying = _player.playing && !completed;
-      final initialPosition = _originalPosition;
-      await _player.pause();
-      pausedOriginal = true;
-      if (!completed) {
-        final currentPosition = _player.processingState == audio.ProcessingState.idle
-            ? initialPosition : _originalPosition;
-        await mixer.seek(currentPosition);
+      if (wasPlaying) {
+        await _pauseOriginalForHandoff();
       }
-      await _restoreVolume();
+      if (request.cancelled || !_isOriginalTrack(track)) {
+        await mixer.close();
+        return;
+      }
+      final stoppedAt = _originalPosition;
+      var usedLatency = Duration.zero;
+      Duration handoffTarget(Duration latency) {
+        if (completed) return Duration.zero;
+        if (!wasPlaying) return stoppedAt;
+        // 原播放器暂停后，已送入 AudioFlinger/HAL/蓝牙管道的音频仍会继续播放，
+        // 按底层输出延迟前移交接点，避免这一段被分轨播放器重播一次。
+        final compensated = stoppedAt + latency * speed;
+        return end != null && compensated > end ? end : compensated;
+      }
+      if (wasPlaying) {
+        final latest = await mixer.snapshot();
+        usedLatency = latest.outputLatency > mixer.outputLatency
+            ? latest.outputLatency
+            : mixer.outputLatency;
+      }
+      final target = handoffTarget(usedLatency);
+      if ((target - mixer.playback!.position).abs() > const Duration(milliseconds: 10)) {
+        await mixer.prepareHandoff(target);
+      }
+      // 蓝牙 A2DP 冷启动时，AudioTrack 可能在重新创建缓冲后才上报完整链路延迟；
+      // 若延迟明显增大，按最新延迟补做一次定位，避免按偏小延迟起播导致重复音。
+      if (wasPlaying &&
+          mixer.outputLatency - usedLatency > const Duration(milliseconds: 20)) {
+        final adjusted = handoffTarget(mixer.outputLatency);
+        if ((adjusted - target).abs() > const Duration(milliseconds: 20)) {
+          await mixer.prepareHandoff(adjusted);
+        }
+      }
+      if (request.cancelled || !_isOriginalTrack(track)) {
+        await mixer.close();
+        return;
+      }
       if (wasPlaying) await mixer.play();
     } catch (_) {
       await mixer.close();
       await _restoreVolume();
-      if (pausedOriginal && wasPlaying) await _start();
+      if (wasPlaying && !_player.playing && _isOriginalTrack(track)) await _start();
       rethrow;
     } finally {
       _updatingQueue = previous;
@@ -430,7 +467,40 @@ class Playback extends BaseAudioHandler {
     }
   }
 
-  Future<void> disableStemMix() => _commands.synchronized(_resumeOriginalFromMix);
+  /// 暂停原播放器并等待原生端回传真实暂停位置，避免沿用 Dart 侧外推的偏移进度。
+  Future<void> _pauseOriginalForHandoff() async {
+    var pausedEvents = 0;
+    final synced = Completer<void>();
+    // just_audio 的 pause() 会先在 Dart 侧同步发出一次估算位置，随后原生端再发回真实位置。
+    final subscription = _player.playbackEventStream.skip(1).listen((_) {
+      if (_player.playing) return;
+      pausedEvents++;
+      if (pausedEvents >= 2 && !synced.isCompleted) synced.complete();
+    });
+    try {
+      await _player.pause();
+      if (!synced.isCompleted) {
+        await synced.future.timeout(
+          const Duration(milliseconds: 50),
+          onTimeout: () {},
+        );
+      }
+    } finally {
+      await subscription.cancel();
+    }
+  }
+
+  Future<void> disableStemMix() => _commands.synchronized(() async {
+    await stemMixer?.setMixEnabled(false);
+  });
+
+  Future<void> clearStemCache() => _commands.synchronized(() async {
+    final mixer = stemMixer;
+    if (mixer == null || mixer.mixEnabled) return;
+    // 当前歌曲可能仍从缓存连续播放，删除文件前先交回原播放器。
+    if (mixer.active) await _resumeOriginalFromMix();
+    await mixer.clear();
+  });
 
   Future<void> _resumeOriginalFromMix() async {
     final mixer = stemMixer;
@@ -441,18 +511,23 @@ class Playback extends BaseAudioHandler {
     _updatingQueue = true;
     try {
       _cancelFade();
-      final mixed = (await mixer.close())!;
-      _selectedIndex = slot;
-      _savedPosition = mixed.position;
       if (_player.processingState == audio.ProcessingState.idle) {
-        await _setSources(tracks.value, slot, mixed.position);
-      } else {
-        final originalDuration = _player.duration;
-        await _player.seek(originalDuration != null && mixed.position > originalDuration
-            ? originalDuration : mixed.position, index: slot);
+        await _setSources(tracks.value, slot, mixer.playback!.position, preload: true);
       }
-      await _restoreVolume();
-      if (wasPlaying) await _start();
+      // 冷加载可能耗时较长，此时重新读取分轨引擎的实时进度。
+      final mixed = await mixer.snapshot();
+      _selectedIndex = slot;
+      final resumeAt = wasPlaying
+          ? mixed.position + mixed.outputLatency * _player.speed
+          : mixed.position;
+      final originalDuration = _player.currentIndex == slot ? _player.duration : null;
+      final target = originalDuration != null && resumeAt > originalDuration
+          ? originalDuration : resumeAt;
+      _savedPosition = target;
+      await _player.seek(target, index: slot);
+      if (_player.volume != volume) await _player.setVolume(volume);
+      await mixer.close();
+      if (wasPlaying) unawaited(_playUntilPaused(null));
     } finally {
       _updatingQueue = previous;
       _onStemPlayback(false);
@@ -896,7 +971,9 @@ class Playback extends BaseAudioHandler {
     id: track.id,
     title: track.title,
     artist: track.artist.isEmpty ? null : track.artist,
-    duration: duration,
+    // 冷启动时解码器尚未加载，进度条和副歌标记也需要歌曲总时长。
+    duration: duration != null && duration > Duration.zero ? duration
+        : (track.duration > Duration.zero ? track.duration : null),
     artUri: track.artUri,
   );
 
@@ -1632,6 +1709,15 @@ class Playback extends BaseAudioHandler {
 
   @override
   Future<void> seek(Duration position) => _commands.synchronized(() async {
+    if (_player.processingState == audio.ProcessingState.idle && _mixPlayback == null) {
+      final track = tracks.value.elementAtOrNull(index);
+      if (track == null || track.duration <= Duration.zero) return;
+      await _setSources(tracks.value, index, position);
+      _savedPosition = position;
+      _publish();
+      saveProgress();
+      return;
+    }
     if (_duration == null) return;
     final mixer = stemMixer;
     if (mixer?.active == true) {

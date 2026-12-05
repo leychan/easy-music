@@ -3,6 +3,7 @@ package dev.easymusic.easy_music
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
@@ -59,6 +60,14 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
     @Volatile private var playingFile: File? = null
     private var player: ExoPlayer? = null
     private var processor: StemMixProcessor? = null
+    @Volatile private var outputTrack: AudioTrack? = null
+    private val trackLatencyMethod = runCatching {
+        AudioTrack::class.java.getMethod("getLatency")
+    }.getOrNull()
+    private val streamLatencyMethod = runCatching {
+        AudioManager::class.java.getMethod("getOutputLatency", Int::class.javaPrimitiveType)
+    }.getOrNull()
+    private var lowLatencyOutput = false
     private var token = 0L
     private var loadResult: MethodChannel.Result? = null
     private var foreground = false
@@ -137,6 +146,7 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
                 }
                 "clear" -> clear(result)
                 "load" -> load(call, result)
+                "snapshot" -> result.success(snapshot())
                 "close" -> {
                     val state = snapshot()
                     closePlayer()
@@ -149,8 +159,7 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
                     result.success(null)
                 }
                 "karaoke" -> {
-                    setKaraoke(call.argument<Boolean>("enabled") == true)
-                    result.success(snapshot())
+                    setKaraoke(call.argument<Boolean>("enabled") == true, result)
                 }
                 "volume" -> {
                     player?.volume = call.gain("volume")
@@ -173,10 +182,15 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
                     requirePlayer().pause()
                     result.success(snapshot())
                 }
-                "seek" -> {
+                "seek", "prepareHandoff" -> {
                     microphone?.discardBefore(System.nanoTime())
                     requirePlayer().seekTo(call.number("position").toLong().coerceAtLeast(0))
-                    result.success(snapshot())
+                    // 切换前等定位后的缓冲完成，期间原声可以继续播放。
+                    if (call.method == "prepareHandoff" && requirePlayer().playbackState == Player.STATE_BUFFERING) {
+                        loadResult = result
+                    } else {
+                        result.success(snapshot())
+                    }
                 }
                 else -> result.notImplemented()
             }
@@ -187,6 +201,8 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
             if (call.method == "load") {
                 loadResult = null
                 closePlayer()
+            } else if (call.method == "karaoke") {
+                loadResult = null
             }
             result.error("playback", "无法播放分轨，请重试。", null)
         }
@@ -204,7 +220,7 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
         schedulePositionTick()
     }
 
-    private fun setKaraoke(enabled: Boolean) {
+    private fun setKaraoke(enabled: Boolean, result: MethodChannel.Result) {
         if (enabled) {
             requirePlayer()
             if (!foreground ||
@@ -213,7 +229,27 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
             }
         }
         karaoke = enabled
+        val current = player
+        val file = playingFile
+        if (enabled && !lowLatencyOutput && current != null && file != null) {
+            // 仅在开启实验性 K 歌耳返时切换到低延迟输出通路，普通分轨保持与原播放器同通路。
+            val resumePlaying = current.playWhenReady
+            val gains = processor?.gains ?: MixGains()
+            startPlayer(
+                file = file,
+                positionMs = current.currentPosition.coerceAtLeast(0L),
+                gains = gains,
+                volume = current.volume,
+                speed = current.playbackParameters.speed,
+                repeatOne = current.repeatMode == Player.REPEAT_MODE_ONE,
+                lowLatency = true,
+                playWhenReady = resumePlaying,
+                result = result,
+            )
+            return
+        }
         updateMicrophone()
+        result.success(snapshot())
     }
 
     private fun updateMicrophone() {
@@ -336,8 +372,34 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
             ?: throw StemFailure("file", "分轨缓存已失效，请重新启用。")
         closePlayer()
         token = call.number("id").toLong()
+        startPlayer(
+            file = file,
+            positionMs = call.number("position").toLong(),
+            gains = MixGains(call.gain("vocals"), call.gain("accompaniment")),
+            volume = call.gain("volume"),
+            speed = call.number("speed").toFloat(),
+            repeatOne = call.argument<Boolean>("repeatOne") == true,
+            lowLatency = false,
+            playWhenReady = false,
+            result = result,
+        )
+    }
+
+    private fun startPlayer(
+        file: File,
+        positionMs: Long,
+        gains: MixGains,
+        volume: Float,
+        speed: Float,
+        repeatOne: Boolean,
+        lowLatency: Boolean,
+        playWhenReady: Boolean,
+        result: MethodChannel.Result,
+    ) {
+        releasePlayerInstance()
+        lowLatencyOutput = lowLatency
         val mixer = StemMixProcessor().apply {
-            gains = MixGains(call.gain("vocals"), call.gain("accompaniment"))
+            this.gains = gains
         }
         val renderers = object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
@@ -345,27 +407,31 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
                 enableFloatOutput: Boolean,
                 enableAudioOutputPlaybackParameters: Boolean,
             ): AudioSink {
-                val output = AudioTrackAudioOutputProvider.Builder(context)
+                val outputBuilder = AudioTrackAudioOutputProvider.Builder(context)
                     .setAudioTrackBufferSizeProvider(DefaultAudioTrackBufferSizeProvider.Builder()
                         .setMinPcmBufferDurationUs(25000)
                         .setMaxPcmBufferDurationUs(75000)
                         .build())
-                    .setAudioTrackBuilderModifier { builder, _ ->
+                if (lowLatency) {
+                    outputBuilder.setAudioTrackBuilderModifier { builder, _ ->
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                             builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                         }
                     }
-                    .build()
+                }
+                val output = outputBuilder.build()
                 val karaokeOutput = object : ForwardingAudioOutputProvider(output) {
                     override fun getAudioOutput(config: AudioOutputProvider.OutputConfig): AudioOutput {
                         val delegate = super.getAudioOutput(config)
+                        val track = (delegate as? AudioTrackAudioOutput)?.audioTrack
+                        if (track != null) outputTrack = track
                         // 在最后一次写入前加入麦克风，避免耳返随着伴奏一起提前缓冲。
                         return if (config.encoding == C.ENCODING_PCM_16BIT && config.sampleRate == STEM_SAMPLE_RATE &&
                             Integer.bitCount(config.channelMask) == 2 &&
                             !config.isOffload && !config.isTunneling) {
                             KaraokeAudioOutput(
                                 delegate, { microphone }, { microphoneGain }, { microphoneReverb },
-                                (delegate as? AudioTrackAudioOutput)?.audioTrack?.let(::KaraokeOutputBuffer),
+                                track?.let(::KaraokeOutputBuffer),
                             )
                         } else {
                             delegate
@@ -388,9 +454,17 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
                 if (current !== this@StemPlugin.player) return
                 if (current.playbackState == Player.STATE_ENDED) karaoke = false
                 updateMicrophone()
-                if (current.playbackState == Player.STATE_READY) {
-                    loadResult?.success(snapshot())
-                    loadResult = null
+                if (current.playbackState == Player.STATE_READY || current.playbackState == Player.STATE_ENDED) {
+                    val pending = loadResult
+                    if (pending != null) {
+                        val state = snapshot()
+                        Log.i(
+                            "EasyMusicStems",
+                            "ready pos=${current.currentPosition}ms outputLatency=${state?.get("outputLatencyMs")}ms lowLatency=$lowLatencyOutput",
+                        )
+                        pending.success(state)
+                        loadResult = null
+                    }
                 }
                 emitPlayback()
                 schedulePositionTick()
@@ -429,12 +503,24 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
         )
         current.setHandleAudioBecomingNoisy(true)
         current.setWakeMode(C.WAKE_MODE_LOCAL)
-        current.volume = call.gain("volume")
-        current.setPlaybackSpeed(call.number("speed").toFloat())
-        current.repeatMode = if (call.argument<Boolean>("repeatOne") == true)
-            Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-        current.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)), call.number("position").toLong())
+        current.volume = volume
+        current.setPlaybackSpeed(speed)
+        current.repeatMode = if (repeatOne) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        current.playWhenReady = playWhenReady
+        current.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)), positionMs)
         current.prepare()
+    }
+
+    private fun releasePlayerInstance() {
+        main.removeCallbacks(positionTick)
+        loadResult?.error("cancelled", null, null)
+        loadResult = null
+        val old = player
+        player = null
+        outputTrack = null
+        old?.release()
+        processor = null
+        lowLatencyOutput = false
     }
 
     private fun closePlayer() {
@@ -442,14 +528,28 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
         updateMicrophone()
         microphoneGain = DEFAULT_MICROPHONE_GAIN
         microphoneReverb = DEFAULT_MICROPHONE_REVERB
-        main.removeCallbacks(positionTick)
-        loadResult?.error("cancelled", null, null)
-        loadResult = null
-        val old = player
-        player = null
-        old?.release()
-        processor = null
+        releasePlayerInstance()
         playingFile = null
+    }
+
+    /** 估算底层 AudioFlinger/HAL/蓝牙链路延迟（扣除 AudioTrack 自身缓冲）。 */
+    private fun outputLatencyMs(): Long {
+        val trackNetMs = outputTrack?.let { track ->
+            runCatching {
+                if (track.state != AudioTrack.STATE_INITIALIZED) return@runCatching 0L
+                val rate = track.sampleRate
+                if (rate <= 0) return@runCatching 0L
+                val bufferMs = track.bufferSizeInFrames.toLong() * 1000L / rate
+                val totalMs = (trackLatencyMethod?.invoke(track) as? Int)?.toLong() ?: return@runCatching 0L
+                (totalMs - bufferMs).coerceIn(0L, 1000L)
+            }.getOrDefault(0L)
+        } ?: 0L
+        val streamMs = runCatching {
+            val audio = context.getSystemService(AudioManager::class.java) ?: return@runCatching 0L
+            ((streamLatencyMethod?.invoke(audio, AudioManager.STREAM_MUSIC) as? Int)?.toLong() ?: 0L)
+                .coerceIn(0L, 1000L)
+        }.getOrDefault(0L)
+        return maxOf(trackNetMs, streamMs)
     }
 
     private fun snapshot(): Map<String, Any?>? = player?.let {
@@ -460,6 +560,7 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
             "position" to it.currentPosition,
             "duration" to it.duration.coerceAtLeast(0),
             "buffered" to it.bufferedPosition,
+            "outputLatencyMs" to outputLatencyMs(),
             "karaoke" to karaoke,
             "microphoneInput" to (if (karaoke) microphone?.status() else null),
         )

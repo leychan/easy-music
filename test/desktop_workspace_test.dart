@@ -1829,7 +1829,7 @@ void main() {
         );
       }),
     ));
-    final library = MusicLibrary(account);
+    final library = MusicLibrary(account, store: store);
     addTearDown(store.close);
     addTearDown(player.positions.close);
     addTearDown(account.dispose);
@@ -1855,6 +1855,10 @@ void main() {
     await tester.pumpAndSettle();
     final known = find.byTooltip('副歌 00:30');
     expect(known, findsNWidgets(2));
+    expect(requests, 1);
+    final reopened = MusicLibrary(account, store: store);
+    addTearDown(reopened.dispose);
+    expect(await reopened.trackChorusStart(online), const Duration(seconds: 30));
     expect(requests, 1);
     await tester.tap(find.byType(Slider).last);
     expect(player.lastSeek, const Duration(seconds: 30));

@@ -1111,15 +1111,31 @@ class MusicLibrary extends ChangeNotifier {
   Future<Duration?>? trackChorusStart(Track? track) {
     final hash = track?.lyricHash?.toLowerCase();
     final musicApi = api;
-    if (hash == null || musicApi == null) return null;
+    if (hash == null) return null;
     final cached = _chorusStarts[hash];
     if (cached != null) return cached;
     if (_chorusStarts.length >= _cacheLimit) {
       _chorusStarts.remove(_chorusStarts.keys.first);
     }
+    // 冷启动先用上次取得的副歌时间，账号和网络尚未就绪时也能画出标记。
+    final key = 'chorus.startMs.$hash';
+    final savedMs = int.tryParse(_store?.readPreference(key) ?? '');
+    if (savedMs != null && savedMs >= 0) {
+      return _chorusStarts[hash] = Future.value(Duration(milliseconds: savedMs));
+    }
+    if (musicApi == null) return null;
     // 两个进度条共用一次请求。请求失败时，下次打开仍可重试。
     late final Future<Duration?> request;
-    request = musicApi.chorusStart(hash).onError<Exception>((_, _) {
+    request = musicApi.chorusStart(hash).then((start) {
+      if (start != null && !_disposed) {
+        try {
+          _store?.savePreference(key, start.inMilliseconds.toString());
+        } on Exception {
+          // 存储不可写时仍显示本次查询结果。
+        }
+      }
+      return start;
+    }).onError<Exception>((_, _) {
       if (_chorusStarts[hash] == request) _chorusStarts.remove(hash);
       return null;
     });

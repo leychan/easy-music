@@ -146,8 +146,18 @@ class SessionStore {
   }
 
   SavedSession read() {
-    final rows = _database.select('SELECT * FROM queue ORDER BY slot');
-    final tracks = rows.map(_trackFromRow).toList();
+    // 老队列中的本地歌曲可能没有时长，优先复用上次实际播放时测出的值。
+    final rows = _database.select('''
+      SELECT queue.*, history.duration_ms AS played_duration_ms FROM queue
+      LEFT JOIN playback_history AS history ON history.id = queue.id
+      ORDER BY slot
+    ''');
+    final tracks = rows.map((row) {
+      final track = _trackFromRow(row);
+      final playedMs = row['played_duration_ms'] as int? ?? 0;
+      return track.duration == Duration.zero && playedMs > 0
+          ? track.copyWith(duration: Duration(milliseconds: playedMs)) : track;
+    }).toList();
     final state = _database.select('SELECT * FROM playback').firstOrNull;
     return SavedSession(
       tracks,

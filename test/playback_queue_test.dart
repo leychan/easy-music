@@ -47,6 +47,25 @@ void main() {
     expect(player.index, 2);
   });
 
+  test('冷启动无需播放即可恢复历史时长、进度及拖动位置', () async {
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final song = track('saved');
+    const total = Duration(minutes: 3);
+    const elapsed = Duration(seconds: 40);
+    store.replaceQueue(SavedSession([track('first'), song], 1, elapsed));
+    store.recordPlayed(song.copyWith(duration: total), DateTime.now());
+    final player = Playback(store);
+    addTearDown(player.clearQueue);
+    await player.restore();
+    expect(player.mediaItem.value?.duration, total);
+    expect(player.position, elapsed);
+    await player.seek(const Duration(minutes: 1));
+    expect(player.position, const Duration(minutes: 1));
+    expect(store.read().position, player.position);
+    expect(player.playbackState.value.playing, isFalse);
+  });
+
   test('进度和缓冲变化不刷新界面状态，追加队列会更新下一首按钮', () async {
     final store = SessionStore(':memory:');
     addTearDown(store.close);

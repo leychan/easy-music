@@ -34,6 +34,7 @@ void main() {
           'duration': 10000,
           'position': args?['position'] ?? 0,
           'buffered': 10000,
+          'outputLatencyMs': 320,
           'karaoke': karaoke,
         },
         _ => null,
@@ -53,6 +54,28 @@ void main() {
         const StandardMethodCodec().encodeSuccessEnvelope(event),
         null,
       );
+
+  test('开关分轨只调整混音，保留播放进度和滑块设置', () async {
+    final mixer = StemMixer(onPlayback: (_) {}, onError: (_) {});
+    addTearDown(mixer.dispose);
+    final request = mixer.begin()!;
+    await mixer.load(
+      request: request, sourceTrackId: 'song', path: '/cache/stems.wav',
+      position: const Duration(seconds: 3), volume: 0.8, speed: 1, repeatOne: false,
+    );
+    await mixer.setGains(voice: 0.2, music: 0.7);
+    calls.clear();
+    await mixer.setMixEnabled(false);
+    expect(mixer.mixEnabled, isFalse);
+    expect(calls.single.arguments['vocals'], 1.0);
+    expect(calls.single.arguments['accompaniment'], 1.0);
+    await mixer.setMixEnabled(true);
+    expect(calls.map((call) => call.method), ['mix', 'mix']);
+    expect(calls.last.arguments['vocals'], 0.2);
+    expect(calls.last.arguments['accompaniment'], 0.7);
+    expect(mixer.playback!.position, const Duration(seconds: 3));
+    expect(mixer.outputLatency, const Duration(milliseconds: 320));
+  });
 
   test('分轨进度只更新当前请求，取消后忽略迟到的事件', () async {
     final mixer = StemMixer(onPlayback: (_) {}, onError: (_) {});

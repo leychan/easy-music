@@ -22,7 +22,7 @@ class StemMixButton extends StatelessWidget {
       listenable: mixer,
       builder: (context, _) => IconButton(
         tooltip: '人声 / 伴奏',
-        isSelected: mixer.trackId == track.id,
+        isSelected: mixer.mixEnabled && mixer.trackId == track.id,
         icon: const Icon(Icons.mic_none_rounded),
         selectedIcon: Icon(
           Icons.mic_rounded,
@@ -86,7 +86,7 @@ class _StemMixPanelState extends State<_StemMixPanel> {
     if (mounted) {
       setState(() {
         _switching = false;
-        if (mixer.trackId == track.id) _preparedHere = true;
+        if (mixer.mixEnabled && mixer.trackId == track.id) _preparedHere = true;
       });
     }
   }
@@ -110,7 +110,7 @@ class _StemMixPanelState extends State<_StemMixPanel> {
                 player.tracks,
               ]),
               builder: (context, _) {
-                final active = mixer.trackId == track.id;
+                final active = mixer.mixEnabled && mixer.trackId == track.id;
                 final request = mixer.preparation;
                 final stillCurrent =
                     current.data?.trackId == track.id &&
@@ -257,10 +257,10 @@ class _StemMixPanelState extends State<_StemMixPanel> {
                             ),
                     ),
                     TextButton(
-                      onPressed: mixer.active || busy
+                      onPressed: mixer.mixEnabled || busy
                           ? null
                           : () => _run(() async {
-                              await mixer.clear();
+                              await player.clearStemCache();
                               if (mounted) {
                                 setState(() {
                                   _resources = Future.value(false);

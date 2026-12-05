@@ -25,13 +25,17 @@ class StemPlayback {
       playing = values['playing'] == true,
       position = Duration(milliseconds: values['position'] as int),
       duration = Duration(milliseconds: values['duration'] as int),
-      buffered = Duration(milliseconds: values['buffered'] as int);
+      buffered = Duration(milliseconds: values['buffered'] as int),
+      outputLatency = Duration(
+        milliseconds: (values['outputLatencyMs'] as num?)?.toInt() ?? 0,
+      );
 
   final audio.ProcessingState state;
   final bool playing;
   final Duration position;
   final Duration duration;
   final Duration buffered;
+  final Duration outputLatency;
 }
 
 typedef KaraokeInput = ({
@@ -74,8 +78,11 @@ class StemMixer extends ChangeNotifier {
   final _microphoneInput = ValueNotifier<KaraokeInput?>(null);
   int? _karaokeRequest;
   bool clearing = false;
+  bool mixEnabled = false;
+  int _karaokeGeneration = 0;
 
   bool get active => playbackId != null;
+  Duration get outputLatency => playback?.outputLatency ?? Duration.zero;
   bool get changingKaraoke => active && _karaokeRequest == playbackId;
   ValueListenable<KaraokeInput?> get microphoneInput => _microphoneInput;
   double vocalsFor(String id) => _gainTrackId == id ? vocals : 1;
@@ -155,6 +162,7 @@ class StemMixer extends ChangeNotifier {
         })
         .timeout(const Duration(seconds: 10));
     playbackId = request.id;
+    mixEnabled = true;
     trackId = sourceTrackId;
     _gainTrackId = sourceTrackId;
     playback = StemPlayback(state!);
@@ -171,6 +179,7 @@ class StemMixer extends ChangeNotifier {
 
   Future<StemPlayback?> close() async {
     playbackId = null;
+    mixEnabled = false;
     trackId = null;
     final previous = playback;
     playback = null;
@@ -186,6 +195,15 @@ class StemMixer extends ChangeNotifier {
   Future<void> pause() => _transport('pause');
   Future<void> seek(Duration position) =>
       _transport('seek', {'position': position.inMilliseconds});
+  Future<void> prepareHandoff(Duration position) =>
+      _transport('prepareHandoff', {'position': position.inMilliseconds})
+          .timeout(const Duration(seconds: 10));
+
+  Future<StemPlayback> snapshot() async {
+    final state = await _methods.invokeMapMethod<Object?, Object?>('snapshot');
+    return state == null ? playback! : StemPlayback(state);
+  }
+
   Future<void> setSpeed(double speed) => _transport('speed', {'speed': speed});
 
   Future<void> setRepeatOne(bool enabled) =>
@@ -200,14 +218,16 @@ class StemMixer extends ChangeNotifier {
     final id = playbackId;
     if (id == null) return;
     if (!enabled) {
+      _karaokeGeneration++;
       if (karaokeEnabled || changingKaraoke) {
         await _transport('karaoke', {'enabled': false});
       }
       return;
     }
-    if (changingKaraoke || karaokeEnabled || allowKaraoke?.call() == false) {
+    if (!mixEnabled || changingKaraoke || karaokeEnabled || allowKaraoke?.call() == false) {
       return;
     }
+    final generation = _karaokeGeneration;
     _karaokeRequest = id;
     karaokeError = null;
     notifyListeners();
@@ -215,7 +235,7 @@ class StemMixer extends ChangeNotifier {
       final granted = await _external.invokeMethod<bool>(
         'karaokeMicrophonePermission',
       );
-      if (id != playbackId || allowKaraoke?.call() == false) return;
+      if (generation != _karaokeGeneration || id != playbackId || allowKaraoke?.call() == false) return;
       if (granted != true) {
         throw PlatformException(
           code: 'microphone',
@@ -235,15 +255,28 @@ class StemMixer extends ChangeNotifier {
     double? mic,
     double? room,
   }) async {
-    if (!active) return;
+    if (!mixEnabled) return;
     vocals = voice ?? vocals;
     accompaniment = music ?? accompaniment;
     microphone = mic ?? microphone;
     reverb = room ?? reverb;
     notifyListeners();
+    await _applyGains(true);
+  }
+
+  Future<void> setMixEnabled(bool enabled) async {
+    if (!active || enabled == mixEnabled) return;
+    if (!enabled) await setKaraoke(false);
+    await _applyGains(enabled);
+    mixEnabled = enabled;
+    notifyListeners();
+  }
+
+  // 伴奏由原声减去人声得到。两轨恢复等量即可还原歌曲，无需切换音频输出。
+  Future<void> _applyGains(bool enabled) async {
     await _methods.invokeMethod<void>('mix', {
-      'vocals': vocals,
-      'accompaniment': accompaniment,
+      'vocals': enabled ? vocals : 1.0,
+      'accompaniment': enabled ? accompaniment : 1.0,
       'microphone': microphone,
       'reverb': reverb,
     });
