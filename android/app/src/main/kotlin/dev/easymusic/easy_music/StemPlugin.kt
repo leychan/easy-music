@@ -41,6 +41,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @OptIn(UnstableApi::class)
@@ -79,20 +80,18 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
     private val positionTick = object : Runnable {
         override fun run() {
             val current = player ?: return
-            if (current.isPlaying && sink != null) {
-                emitPlayback(tick = true)
-                main.postDelayed(this, positionTickDelay)
+            if (foreground && current.isPlaying && sink != null) {
+                emitPositionTick(current)
+                main.postDelayed(this, POSITION_TICK_MS)
             }
         }
     }
 
-    // 锁屏时降低同步频率，仍为恢复播放进度保留最近的位置。
-    private val positionTickDelay get() = if (foreground) 180L else 1000L
-
     private fun schedulePositionTick() {
         main.removeCallbacks(positionTick)
-        if (player?.isPlaying == true && sink != null) {
-            main.postDelayed(positionTick, positionTickDelay)
+        // 熄屏或退到后台时停止进度定时推流，回到前台再由 setForeground(true) 立即同步。
+        if (foreground && player?.isPlaying == true && sink != null) {
+            main.postDelayed(positionTick, POSITION_TICK_MS)
         }
     }
 
@@ -214,8 +213,8 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
             karaoke = false
             updateMicrophone()
             emitPlayback()
-        } else {
-            emitPlayback(tick = true)
+        } else if (visible) {
+            player?.let(::emitPositionTick)
         }
         schedulePositionTick()
     }
@@ -407,10 +406,13 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
                 enableFloatOutput: Boolean,
                 enableAudioOutputPlaybackParameters: Boolean,
             ): AudioSink {
+                // 普通分轨放宽 PCM 缓冲至 100-200ms 减少音频线程唤醒；K 歌耳返保持 25-75ms 低延迟。
+                val minBufferUs = if (lowLatency) KARAOKE_MIN_BUFFER_US else STEM_MIN_BUFFER_US
+                val maxBufferUs = if (lowLatency) KARAOKE_MAX_BUFFER_US else STEM_MAX_BUFFER_US
                 val outputBuilder = AudioTrackAudioOutputProvider.Builder(context)
                     .setAudioTrackBufferSizeProvider(DefaultAudioTrackBufferSizeProvider.Builder()
-                        .setMinPcmBufferDurationUs(25000)
-                        .setMaxPcmBufferDurationUs(75000)
+                        .setMinPcmBufferDurationUs(minBufferUs)
+                        .setMaxPcmBufferDurationUs(maxBufferUs)
                         .build())
                 if (lowLatency) {
                     outputBuilder.setAudioTrackBuilderModifier { builder, _ ->
@@ -566,9 +568,23 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
         )
     }
 
-    private fun emitPlayback(tick: Boolean = false) {
+    private fun emitPlayback() {
         val state = snapshot() ?: return
-        sink?.success(state + mapOf("event" to (if (tick) "position" else "playback")))
+        sink?.success(state + mapOf("event" to "playback"))
+    }
+
+    /** 定时进度只发送轻量字段，避免主线程每 180ms 反射查询底层输出延迟。 */
+    private fun emitPositionTick(current: ExoPlayer) {
+        val target = sink ?: return
+        val payload = HashMap<String, Any?>(5)
+        payload["event"] = "position"
+        payload["id"] = token
+        payload["position"] = current.currentPosition
+        if (karaoke) {
+            payload["karaoke"] = true
+            payload["microphoneInput"] = microphone?.status()
+        }
+        target.success(payload)
     }
 
     private fun requirePlayer(): ExoPlayer =
@@ -577,6 +593,14 @@ internal class StemPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Even
     private fun MethodCall.number(key: String): Number = requireNotNull(argument<Number>(key))
 
     private fun MethodCall.gain(key: String): Float = number(key).toFloat().coerceIn(0f, 1f)
+
+    private companion object {
+        const val POSITION_TICK_MS = 180L
+        const val KARAOKE_MIN_BUFFER_US = 25_000
+        const val KARAOKE_MAX_BUFFER_US = 75_000
+        const val STEM_MIN_BUFFER_US = 100_000
+        const val STEM_MAX_BUFFER_US = 200_000
+    }
 }
 
 private data class MixGains(val vocals: Float = 1f, val accompaniment: Float = 1f)
@@ -598,21 +622,47 @@ private class StemMixProcessor : BaseAudioProcessor() {
         val output = replaceOutputBuffer(input.remaining() / 2).order(ByteOrder.LITTLE_ENDIAN)
         input.order(ByteOrder.LITTLE_ENDIAN)
         val target = gains
+        if (vocals == target.vocals && accompaniment == target.accompaniment) {
+            if (vocals == 1f && accompaniment == 1f) {
+                // 1:1 还原原声（STEM_HEADROOM = 0.5f，除以 0.5 等价于左移 1 位）走纯整型快路径。
+                while (input.remaining() >= 8) {
+                    val vocalLeft = input.short.toInt()
+                    val vocalRight = input.short.toInt()
+                    val musicLeft = input.short.toInt()
+                    val musicRight = input.short.toInt()
+                    output.putShort(((vocalLeft + musicLeft) shl 1).coerceIn(-32768, 32767).toShort())
+                    output.putShort(((vocalRight + musicRight) shl 1).coerceIn(-32768, 32767).toShort())
+                }
+            } else {
+                // 滑块静止的稳态直接复用预缩放系数，省去逐采样平滑与浮点除法。
+                val vocalScale = vocals / STEM_HEADROOM
+                val musicScale = accompaniment / STEM_HEADROOM
+                while (input.remaining() >= 8) {
+                    val vocalLeft = input.short
+                    val vocalRight = input.short
+                    val musicLeft = input.short
+                    val musicRight = input.short
+                    output.putShort((vocalLeft * vocalScale + musicLeft * musicScale).roundToInt().coerceIn(-32768, 32767).toShort())
+                    output.putShort((vocalRight * vocalScale + musicRight * musicScale).roundToInt().coerceIn(-32768, 32767).toShort())
+                }
+            }
+            output.flip()
+            return
+        }
+        val invHeadroom = 1f / STEM_HEADROOM
         while (input.remaining() >= 8) {
-            // 消除快速拖动滑块时的增益突变，混音线程只处理已经读取好的 PCM。
-            vocals += (target.vocals - vocals) * 0.005f
-            accompaniment += (target.accompaniment - accompaniment) * 0.005f
+            // 消除快速拖动滑块时的增益突变，收敛到阈值内后贴齐目标值以尽快切回稳态快路径。
+            val vocalDiff = target.vocals - vocals
+            vocals = if (abs(vocalDiff) < 1e-4f) target.vocals else vocals + vocalDiff * 0.005f
+            val musicDiff = target.accompaniment - accompaniment
+            accompaniment = if (abs(musicDiff) < 1e-4f) target.accompaniment else accompaniment + musicDiff * 0.005f
             val vocalLeft = input.short
             val vocalRight = input.short
             val musicLeft = input.short
             val musicRight = input.short
-            output.putShort(mix(vocalLeft, musicLeft))
-            output.putShort(mix(vocalRight, musicRight))
+            output.putShort(((vocalLeft * vocals + musicLeft * accompaniment) * invHeadroom).roundToInt().coerceIn(-32768, 32767).toShort())
+            output.putShort(((vocalRight * vocals + musicRight * accompaniment) * invHeadroom).roundToInt().coerceIn(-32768, 32767).toShort())
         }
         output.flip()
     }
-
-    private fun mix(voice: Short, music: Short): Short =
-        ((voice * vocals + music * accompaniment) / STEM_HEADROOM).roundToInt()
-            .coerceIn(-32768, 32767).toShort()
 }

@@ -1,6 +1,5 @@
-import 'dart:async';
-
 import 'package:audio_service/audio_service.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../music/music_library.dart';
@@ -215,14 +214,16 @@ class _SpinningCover extends StatefulWidget {
 }
 
 class _SpinningCoverState extends State<_SpinningCover>
-    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   static const _rotationPeriod = Duration(seconds: 18);
   static const _androidFrameInterval = Duration(milliseconds: 33);
   late final _turns = AnimationController(
     vsync: this,
     duration: _rotationPeriod,
   );
-  Timer? _rotationTimer;
+  late final Ticker _androidTicker = createTicker(_onAndroidTick);
+  double _androidStartTurns = 0;
+  Duration? _lastAndroidSample;
 
   @override
   void initState() {
@@ -256,29 +257,37 @@ class _SpinningCoverState extends State<_SpinningCover>
         widget.spinning && active && !MediaQuery.disableAnimationsOf(context);
     if (android && spinning) {
       if (_turns.isAnimating) _turns.stop();
-      _rotationTimer ??= _startRotationTimer();
+      if (!_androidTicker.isActive) {
+        _androidStartTurns = _turns.value;
+        _lastAndroidSample = null;
+        _androidTicker.start();
+      }
       return;
     }
-    _rotationTimer?.cancel();
-    _rotationTimer = null;
+    if (_androidTicker.isActive) {
+      _androidTicker.stop();
+      _lastAndroidSample = null;
+    }
     // 暂停时保留角度，继续播放后从原处接着转。
     if (spinning && !_turns.isAnimating) _turns.repeat();
     if (!spinning && _turns.isAnimating) _turns.stop();
   }
 
-  Timer _startRotationTimer() {
-    final start = _turns.value;
-    // 一圈要 18 秒，每 33 毫秒更新一次，给系统切换动画留出渲染时间。
-    return Timer.periodic(_androidFrameInterval, (timer) {
-      final elapsed = timer.tick * _androidFrameInterval.inMicroseconds;
-      _turns.value = (start + elapsed / _rotationPeriod.inMicroseconds) % 1;
-    });
+  void _onAndroidTick(Duration elapsed) {
+    // 对齐 VSync 每 33ms 采样一次（约 30fps），既保持 18 秒一圈的顺滑视觉，又避免非对齐定时唤醒。
+    final previous = _lastAndroidSample;
+    if (previous != null && elapsed - previous < _androidFrameInterval) return;
+    _lastAndroidSample = elapsed;
+    _turns.value =
+        (_androidStartTurns +
+            elapsed.inMicroseconds / _rotationPeriod.inMicroseconds) %
+        1;
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _rotationTimer?.cancel();
+    _androidTicker.dispose();
     _turns.dispose();
     super.dispose();
   }

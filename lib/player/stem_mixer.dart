@@ -30,6 +30,33 @@ class StemPlayback {
         milliseconds: (values['outputLatencyMs'] as num?)?.toInt() ?? 0,
       );
 
+  StemPlayback.positionUpdate(
+    StemPlayback previous,
+    Map<Object?, Object?> values,
+  ) : state = values.containsKey('state')
+          ? switch (values['state']) {
+              2 => audio.ProcessingState.buffering,
+              3 => audio.ProcessingState.ready,
+              4 => audio.ProcessingState.completed,
+              _ => audio.ProcessingState.idle,
+            }
+          : previous.state,
+      playing = values.containsKey('playing')
+          ? values['playing'] == true
+          : previous.playing,
+      position = Duration(milliseconds: values['position'] as int),
+      duration = values.containsKey('duration')
+          ? Duration(milliseconds: values['duration'] as int)
+          : previous.duration,
+      buffered = values.containsKey('buffered')
+          ? Duration(milliseconds: values['buffered'] as int)
+          : previous.buffered,
+      outputLatency = values.containsKey('outputLatencyMs')
+          ? Duration(
+              milliseconds: (values['outputLatencyMs'] as num?)?.toInt() ?? 0,
+            )
+          : previous.outputLatency;
+
   final audio.ProcessingState state;
   final bool playing;
   final Duration position;
@@ -325,10 +352,20 @@ class StemMixer extends ChangeNotifier {
         karaokeEnabled = false;
         _microphoneInput.value = null;
         notifyListeners();
+      } else if (event['event'] == 'position') {
+        final previous = playback;
+        // 轻量进度事件只包含 position（以及 K 歌时的输入电平），沿用已有的状态与延迟。
+        playback = previous == null
+            ? StemPlayback(event)
+            : StemPlayback.positionUpdate(previous, event);
+        if (event.containsKey('karaoke') || event.containsKey('microphoneInput')) {
+          _updateKaraoke(event);
+        }
+        onPlayback(true);
       } else {
         playback = StemPlayback(event);
         _updateKaraoke(event);
-        onPlayback(event['event'] == 'position');
+        onPlayback(false);
       }
     }
   }

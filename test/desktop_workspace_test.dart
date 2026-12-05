@@ -731,7 +731,7 @@ void main() {
     await tester.pumpAndSettle();
 
     void expectCover(int id) {
-      final row = find.ancestor(of: find.text('歌曲 $id'), matching: find.byType(ListTile));
+      final row = find.ancestor(of: find.text('歌曲 $id'), matching: find.byType(SongTile));
       final image = find.descendant(of: row, matching: find.byType(Image));
       expect(networkImageUrl(tester.widget<Image>(image)), 'https://example.org/150/$id.jpg');
     }
@@ -1956,10 +1956,16 @@ void main() {
     double highlightedWidth() {
       final canvas = TestRecordingCanvas();
       painter.paint(canvas, tester.getSize(painted));
-      final path = canvas.invocations
-          .singleWhere((call) => call.invocation.memberName == #clipPath)
-          .invocation.positionalArguments.single as Path;
-      return path.getBounds().width;
+      expect(
+        canvas.invocations.where((call) => call.invocation.memberName == #clipPath),
+        isEmpty,
+      );
+      final rects = canvas.invocations
+          .where((call) => call.invocation.memberName == #clipRect)
+          .map((call) => call.invocation.positionalArguments.first as Rect)
+          .toList();
+      if (rects.isEmpty) return 0;
+      return rects.fold(0.0, (sum, rect) => sum + rect.width);
     }
 
     expect(highlightedWidth(), 0);
@@ -2618,6 +2624,76 @@ void main() {
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(find.text('私人推荐20').hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('Android 搜索歌曲列表使用轻量化行布局，滚动时底部毛玻璃保持实时模糊', (tester) async {
+    await mount(
+      tester,
+      TargetPlatform.android,
+      const Size(390, 760),
+      emptyQueue: true,
+      respond: (request) => switch (request.url.path) {
+        '/v2/search/song' => {
+          'status': 1,
+          'data': {
+            'total': 25,
+            'lists': [
+              for (var i = 1; i <= 25; i++)
+                {
+                  'SongName': '流畅测试歌曲 $i',
+                  'FileHash': 'PERF$i',
+                  'MixSongID': i,
+                  'SingerName': '测试歌手',
+                },
+            ],
+          },
+        },
+        _ => null,
+      },
+    );
+
+    await tester.tap(find.widgetWithText(NavigationDestination, '搜索'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, '歌曲'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '流畅');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+
+    final songSliver = find.byType(SliverPrototypeExtentList);
+    expect(songSliver, findsOneWidget);
+    final delegate =
+        tester.widget<SliverPrototypeExtentList>(songSliver).delegate as SliverChildBuilderDelegate;
+    expect(delegate.addAutomaticKeepAlives, isFalse);
+
+    final tiles = find.byType(SongTile);
+    expect(tiles, findsWidgets);
+    expect(find.descendant(of: tiles, matching: find.byType(MenuAnchor)), findsNothing);
+    expect(find.descendant(of: tiles, matching: find.byType(ListTile)), findsNothing);
+    expect(find.descendant(of: tiles, matching: find.byType(IconButton)), findsNothing);
+    expect(find.descendant(of: tiles, matching: find.byType(Tooltip)), findsNothing);
+
+    List<bool> blurStates() => tester
+        .widgetList<BackdropFilter>(find.byType(BackdropFilter))
+        .map((filter) => filter.enabled)
+        .toList();
+
+    expect(blurStates(), isNotEmpty);
+    expect(blurStates().every((enabled) => enabled), isTrue);
+
+    final scrollView = find.descendant(
+      of: find.byType(SearchPage),
+      matching: find.byType(CustomScrollView),
+    );
+    final gesture = await tester.startGesture(tester.getCenter(scrollView));
+    await gesture.moveBy(const Offset(0, -180));
+    await tester.pump();
+    // 手机端上下滑动期间底部毛玻璃始终保持实时计算，不中途降级关闭。
+    expect(blurStates().every((enabled) => enabled), isTrue);
+
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(blurStates().every((enabled) => enabled), isTrue);
   });
 }
 

@@ -883,4 +883,36 @@ void main() {
       '49a16555fcd5a0e7ea838849b682fb3d',
     );
   });
+
+  test('大体积响应在后台 Isolate 正确解码并剥离酷狗响应标记', () async {
+    final device = KugouDevice(guid: 'isolate-test', mac: '02:00:00:00:00:00');
+    final largePayload = jsonEncode({
+      'status': 1,
+      'data': {
+        'lists': [
+          for (var i = 0; i < 180; i++)
+            {
+              'SongName': '测试歌曲 $i',
+              'FileHash': 'HASH$i',
+              'MixSongID': i + 1,
+              'SingerName': '歌手甲、歌手乙',
+              'AlbumName': '测试专辑名称填充字段 $i',
+            },
+        ],
+      },
+    });
+    final tagged = '<!--KG_TAG_RES_START-->$largePayload<!--KG_TAG_RES_END-->';
+    expect(utf8.encode(tagged).length, greaterThan(16 * 1024));
+    final client = KugouClient(
+      device,
+      offloadLargeDecode: true,
+      client: MockClient((_) async => http.Response.bytes(utf8.encode(tagged), 200)),
+    );
+    addTearDown(client.close);
+    final api = KugouMusicApi(client);
+    final songs = await api.searchSongs('测试');
+    expect(songs, hasLength(180));
+    expect(songs.first.singers, ['歌手甲', '歌手乙']);
+    expect(songs.last.title, '测试歌曲 179');
+  });
 }

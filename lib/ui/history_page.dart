@@ -68,6 +68,7 @@ class _HistoryPageState extends State<HistoryPage> {
               return const Center(child: Text('还没有播放记录。'));
             }
             return ListView.builder(
+              addAutomaticKeepAlives: false,
               padding: DesktopPageScope.bodyPadding(context, const EdgeInsets.fromLTRB(12, 4, 12, 16)),
               itemCount: entries.length,
               itemBuilder: (context, index) {

@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io' show Platform;
 
 import 'package:android_file_picker/android_file_picker.dart';
-import 'package:audio_service/audio_service.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
@@ -62,7 +61,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   bool _mini = false;
   bool _desktopLyrics = false;
   StreamSubscription<Duration>? _desktopPosition;
-  late final StreamSubscription<PlaybackState> _metadataEvents;
+  late final StreamSubscription<String?> _metadataEvents;
   StreamSubscription<String?>? _notificationTracks;
   (String, int, int)? _metadataTrack;
   String? _desktopLyricsSource;
@@ -81,7 +80,12 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _account.addListener(_accountChanged);
     unawaited(_account.checkDailyVip());
     player.refreshTrackSource = _library.refreshQueuedTrack;
-    _metadataEvents = player.playbackState.listen((_) => _loadTrackDetails());
+    // 仅在当前曲目或队列内容变化时触发元数据补齐，避免纯缓冲/暂停事件反复回调。
+    _metadataEvents = player.mediaItem
+        .map((item) => item?.id)
+        .distinct()
+        .listen((_) => _loadTrackDetails());
+    player.tracks.addListener(_loadTrackDetails);
     if (Platform.isAndroid) {
       player.isNotificationFavorite = (track) {
         final song = Song.fromTrack(track);
@@ -175,6 +179,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     if (Platform.isAndroid) player.setPlaybackUiVisible(false);
     player.refreshTrackSource = null;
     unawaited(_metadataEvents.cancel());
+    player.tracks.removeListener(_loadTrackDetails);
     if (_notificationTracks != null) {
       unawaited(_notificationTracks?.cancel());
       _library.removeListener(player.refreshNotificationFavorite);

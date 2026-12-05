@@ -29,7 +29,8 @@ class AudioCache {
   static final _contentRange = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$');
   static const _maxPendingFiles = 8;
   static const _scanBatchSize = 16;
-  static const _writeBatchBytes = 128 * 1024;
+  // 512KB 批量写盘减少闪存唤醒次数，同时保持远低于 8MiB 内存缓冲上限。
+  static const _writeBatchBytes = 512 * 1024;
   static const _maxBufferedBytes = 8 * _mib;
   static const _touchInterval = Duration(minutes: 2);
   static const _playlistExtensions = {'.m3u8', '.m3u', '.mpd', '.pls'};
@@ -549,6 +550,8 @@ class AudioCache {
         if (!identical(_writes[writing.key], writing)) return;
         final added = writing.recordRange(start, end);
         if (added == 0) return;
+        final bytesBefore = _bytes;
+        final tracksBefore = _entries.length;
         try {
           await _makeRoom(added, keep: writing);
           // 顺序读取时沿用文件位置，只有拖动进度或交错请求才需要移动它。
@@ -567,7 +570,10 @@ class AudioCache {
             }
           }
         } finally {
-          _publishUsage();
+          // 仅当完整缓存占用或曲目数实际变化（提交/淘汰）时再更新统计。
+          if (_bytes != bytesBefore || _entries.length != tracksBefore) {
+            _publishUsage();
+          }
         }
       });
 

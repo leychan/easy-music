@@ -241,7 +241,8 @@ class _SleepTimerDialog extends StatefulWidget {
   State<_SleepTimerDialog> createState() => _SleepTimerDialogState();
 }
 
-class _SleepTimerDialogState extends State<_SleepTimerDialog> {
+class _SleepTimerDialogState extends State<_SleepTimerDialog>
+    with WidgetsBindingObserver {
   final _minutes = TextEditingController(text: '30');
   SleepAction _action = SleepAction.pause;
   Timer? _ticker;
@@ -249,13 +250,33 @@ class _SleepTimerDialogState extends State<_SleepTimerDialog> {
   @override
   void initState() {
     super.initState();
-    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (widget.player.sleepDeadline.value != null) setState(() {});
-    });
+    WidgetsBinding.instance.addObserver(this);
+    widget.player.sleepDeadline.addListener(_syncTicker);
+    _syncTicker();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) => _syncTicker();
+
+  void _syncTicker() {
+    // 仅当已开启定时且应用在前台可见时启动每秒倒计时，避免空闲或后台空转。
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    final appActive = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    final active = widget.player.sleepDeadline.value != null && appActive;
+    if (active) {
+      _ticker ??= Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted && widget.player.sleepDeadline.value != null) setState(() {});
+      });
+    } else {
+      _ticker?.cancel();
+      _ticker = null;
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    widget.player.sleepDeadline.removeListener(_syncTicker);
     _ticker?.cancel();
     _minutes.dispose();
     super.dispose();

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:audio_service/audio_service.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -448,38 +450,153 @@ class PlaybackSeekBar extends StatefulWidget {
 
 class _PlaybackSeekBarState extends State<PlaybackSeekBar> {
   double? _dragPosition;
+  StreamSubscription<Duration>? _positionSubscription;
+  late final ValueNotifier<double> _sliderMs;
+  late final ValueNotifier<({int elapsedSec, int remainingSec})> _timeSeconds;
+  Future<Duration?>? _chorusFuture;
+  Duration? _chorusStart;
+  bool _listeningLibrary = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final initialMs = widget.player.position.inMilliseconds.toDouble();
+    _sliderMs = ValueNotifier<double>(initialMs);
+    _timeSeconds = ValueNotifier(_secondsFor(initialMs));
+    _listenPosition();
+    _syncChorus(reset: true);
+  }
+
+  @override
+  void didUpdateWidget(covariant PlaybackSeekBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.player != widget.player) {
+      unawaited(_positionSubscription?.cancel());
+      _listenPosition();
+      _applyPosition(widget.player.position, force: true);
+    }
+    if (oldWidget.duration != widget.duration) {
+      _timeSeconds.value = _secondsFor(_dragPosition ?? _sliderMs.value);
+    }
+    final trackChanged = oldWidget.track?.id != widget.track?.id ||
+        oldWidget.track?.lyricHash != widget.track?.lyricHash;
+    if (oldWidget.library != widget.library) {
+      _detachLibrary(oldWidget.library);
+      _syncChorus(reset: true);
+    } else if (trackChanged) {
+      _syncChorus(reset: true);
+    }
+  }
+
+  @override
+  void dispose() {
+    unawaited(_positionSubscription?.cancel());
+    _detachLibrary(widget.library);
+    _sliderMs.dispose();
+    _timeSeconds.dispose();
+    super.dispose();
+  }
+
+  void _listenPosition() {
+    _positionSubscription = widget.player.positionStream.listen(_applyPosition);
+  }
+
+  double get _maximumMs {
+    final durationMs = widget.duration?.inMilliseconds ?? 0;
+    return durationMs > 0 ? durationMs.toDouble() : 0.0;
+  }
+
+  ({int elapsedSec, int remainingSec}) _secondsFor(double ms) {
+    final maximum = _maximumMs;
+    final clamped = ms.clamp(0.0, maximum > 0 ? maximum : double.infinity);
+    final elapsedSec = Duration(milliseconds: clamped.round()).inSeconds;
+    final remainingSec = maximum == 0
+        ? 0
+        : Duration(milliseconds: (maximum - clamped).clamp(0, maximum).round())
+              .inSeconds;
+    return (elapsedSec: elapsedSec, remainingSec: remainingSec);
+  }
+
+  void _applyPosition(Duration position, {bool force = false}) {
+    if (_dragPosition != null) return;
+    final ms = position.inMilliseconds.toDouble();
+    final nextSeconds = _secondsFor(ms);
+    final secondsChanged = nextSeconds != _timeSeconds.value;
+    if (secondsChanged) _timeSeconds.value = nextSeconds;
+    final maximum = _maximumMs;
+    // 非拖动时按整秒或肉眼可见位移更新滑块，避免 200ms 频繁重建看不出位移的像素。
+    final stepMs = maximum > 60000
+        ? (maximum / 300).clamp(400.0, 1000.0)
+        : 200.0;
+    final previousMs = _sliderMs.value;
+    if (force ||
+        secondsChanged ||
+        ms <= 0 ||
+        (maximum > 0 && ms >= maximum) ||
+        ms < previousMs ||
+        (ms - previousMs).abs() >= stepMs) {
+      _sliderMs.value = ms;
+    }
+  }
+
+  void _syncChorus({bool reset = false}) {
+    if (reset) {
+      _chorusFuture = null;
+      _chorusStart = null;
+    }
+    final library = widget.library;
+    final track = widget.track;
+    if (library == null || track == null) {
+      _detachLibrary(library);
+      return;
+    }
+    if (_chorusFuture != null) {
+      _detachLibrary(library);
+      return;
+    }
+    final future = library.trackChorusStart(track);
+    if (future == null) {
+      // 冷启动账号尚未就绪时暂未发起查询，监听一次曲库就绪后自动补查。
+      _attachLibrary(library);
+      return;
+    }
+    _detachLibrary(library);
+    _chorusFuture = future;
+    unawaited(future.then((start) {
+      if (!mounted || !identical(_chorusFuture, future)) return;
+      if (_chorusStart != start) setState(() => _chorusStart = start);
+    }));
+  }
+
+  void _attachLibrary(MusicLibrary library) {
+    if (_listeningLibrary) return;
+    _listeningLibrary = true;
+    library.addListener(_onLibraryChanged);
+  }
+
+  void _detachLibrary(MusicLibrary? library) {
+    if (!_listeningLibrary || library == null) return;
+    _listeningLibrary = false;
+    library.removeListener(_onLibraryChanged);
+  }
+
+  void _onLibraryChanged() => _syncChorus();
 
   @override
   Widget build(BuildContext context) {
-    final library = widget.library;
-    if (library == null) return _buildSeekBar(context, null);
-    return ListenableBuilder(
-      listenable: library,
-      builder: (context, _) => FutureBuilder<Duration?>(
-        future: library.trackChorusStart(widget.track),
-        builder: (context, snapshot) => _buildSeekBar(
-          context,
-          snapshot.connectionState == ConnectionState.done ? snapshot.data : null,
-        ),
-      ),
-    );
-  }
-
-  Widget _buildSeekBar(BuildContext context, Duration? start) {
     final duration = widget.duration;
     final durationMs = duration?.inMilliseconds ?? 0;
     final maximum = durationMs > 0 ? durationMs.toDouble() : 0.0;
+    final start = _chorusStart;
     final chorusStart =
         start != null && start >= Duration.zero && start.inMilliseconds < durationMs
         ? start
         : null;
     final labelStyle = Theme.of(context).textTheme.labelSmall;
-    return StreamBuilder<Duration>(
-      stream: widget.player.positionStream,
-      initialData: widget.player.position,
-      builder: (context, snapshot) {
-        final position = snapshot.data ?? Duration.zero;
-        final value = _dragPosition ?? position.inMilliseconds.toDouble();
+    final sliderWidget = ValueListenableBuilder<double>(
+      valueListenable: _sliderMs,
+      builder: (context, currentMs, _) {
+        final value = _dragPosition ?? currentMs;
         final elapsed = formatPlaybackTime(Duration(milliseconds: value.round()));
         final slider = Slider(
           value: value.clamp(0, maximum),
@@ -491,13 +608,19 @@ class _PlaybackSeekBarState extends State<PlaybackSeekBar> {
               : null,
           onChanged: maximum == 0
               ? null
-              : (value) => setState(() => _dragPosition = value),
+              : (value) {
+                  _dragPosition = value;
+                  _sliderMs.value = value;
+                  _timeSeconds.value = _secondsFor(value);
+                },
           onChangeEnd: (value) async {
             await runPlayerAction(
               context,
               () => widget.player.seek(Duration(milliseconds: value.round())),
             );
-            if (mounted) setState(() => _dragPosition = null);
+            if (!mounted) return;
+            _dragPosition = null;
+            _applyPosition(widget.player.position, force: true);
           },
         );
         final markedSlider = chorusStart == null
@@ -507,40 +630,52 @@ class _PlaybackSeekBarState extends State<PlaybackSeekBar> {
                 start: chorusStart,
                 fraction: chorusStart.inMilliseconds / maximum,
               );
-        if (widget.stage) {
-          final timeStyle = labelStyle?.copyWith(
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
-          );
-          final remaining = Duration(
-            milliseconds: (maximum - value).clamp(0, maximum).round(),
-          );
-          return Column(
-            children: [
-              _StageSlider(child: markedSlider),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(elapsed, style: timeStyle),
-                  Text(
-                    maximum == 0 ? '--:--' : '−${formatPlaybackTime(remaining)}',
-                    style: timeStyle,
-                  ),
-                ],
-              ),
-            ],
-          );
-        }
-        return Row(
-          children: [
-            Text(elapsed, style: labelStyle),
-            Expanded(child: markedSlider),
-            Text(
-              duration == null ? '--:--' : formatPlaybackTime(duration),
-              style: labelStyle,
-            ),
-          ],
-        );
+        return widget.stage ? _StageSlider(child: markedSlider) : markedSlider;
       },
+    );
+    if (widget.stage) {
+      final timeStyle = labelStyle?.copyWith(
+        color: Theme.of(context).colorScheme.onSurfaceVariant,
+      );
+      return Column(
+        children: [
+          sliderWidget,
+          ValueListenableBuilder<({int elapsedSec, int remainingSec})>(
+            valueListenable: _timeSeconds,
+            builder: (context, times, _) => Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  formatPlaybackTime(Duration(seconds: times.elapsedSec)),
+                  style: timeStyle,
+                ),
+                Text(
+                  maximum == 0
+                      ? '--:--'
+                      : '−${formatPlaybackTime(Duration(seconds: times.remainingSec))}',
+                  style: timeStyle,
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+    }
+    return Row(
+      children: [
+        ValueListenableBuilder<({int elapsedSec, int remainingSec})>(
+          valueListenable: _timeSeconds,
+          builder: (context, times, _) => Text(
+            formatPlaybackTime(Duration(seconds: times.elapsedSec)),
+            style: labelStyle,
+          ),
+        ),
+        Expanded(child: sliderWidget),
+        Text(
+          duration == null ? '--:--' : formatPlaybackTime(duration),
+          style: labelStyle,
+        ),
+      ],
     );
   }
 }

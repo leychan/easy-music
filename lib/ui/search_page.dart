@@ -85,6 +85,8 @@ class _SearchPageState extends State<SearchPage> {
     _input.addListener(_onInputChanged);
     _resultsScroll.addListener(_prefetch);
     widget.desktopSearch?.addListener(_readDesktopSearch);
+    // 页面级预拉取收藏状态，避免歌曲列表每行滑入时重复触发查询。
+    unawaited(widget.library.loadFavorites());
     if (widget.desktopSearch?.value != null) {
       // 从其他页面提交时，这个页面会在下一帧挂载。
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -215,7 +217,9 @@ class _SearchPageState extends State<SearchPage> {
   void _prefetch() {
     if (!_hasMore || _loadingMore || _moreError != null || !_resultsScroll.hasClients) return;
     final position = _resultsScroll.position;
-    if (!position.hasContentDimensions || position.extentAfter > 120) return;
+    // 首屏未滚动时仅在内容不足一屏附近补页；用户开始滚动后提前预加载，减少滑到底部才等网。
+    final threshold = position.pixels > 0 ? 420.0 : 120.0;
+    if (!position.hasContentDimensions || position.extentAfter > threshold) return;
     // 列表还不到一屏时也自动补页，在滚动通知结束后更新界面。
     scheduleMicrotask(_loadNextPage);
   }
@@ -349,8 +353,20 @@ class _SearchPageState extends State<SearchPage> {
     }
   }
 
-  Future<void> _playAll(List<Song> songs) async {
+  List<Song> _collectPlayableSongs() {
+    // 歌词搜索可能命中同一首歌，按首次出现的顺序入队。
+    final seen = <String>{};
+    return [
+      for (final group in _resultGroups)
+        for (final hit in group.value)
+          if (hit.song case final song? when seen.add(song.id)) song,
+    ];
+  }
+
+  Future<void> _playAll() async {
     if (_playingAll) return;
+    final songs = _collectPlayableSongs();
+    if (songs.isEmpty) return;
     setState(() => _playingAll = true);
     try {
       await playFromList(
@@ -457,28 +473,29 @@ class _SearchPageState extends State<SearchPage> {
         else if (_resultGroups.isEmpty && !_hasMore)
           Expanded(child: _EmptySearchHint(history: widget.library.searchHistory, onPick: _submit))
         else
-          Expanded(child: StreamBuilder<TrackPlayback>(
-            stream: widget.player.trackPlaybackStream,
-            initialData: widget.player.trackPlayback,
-            builder: (context, snapshot) => _buildResults(context, snapshot.requireData),
-          )),
+          Expanded(
+            child: ListenableBuilder(
+              listenable: widget.library,
+              builder: (context, _) => StreamBuilder<TrackPlayback>(
+                stream: widget.player.trackPlaybackStream,
+                initialData: widget.player.trackPlayback,
+                builder: (context, snapshot) => _buildResults(context, snapshot.requireData),
+              ),
+            ),
+          ),
       ],
     );
   }
 
   Widget _buildResults(BuildContext context, TrackPlayback playback) {
     final overview = _type == null;
-    // 歌词搜索可能命中同一首歌，按首次出现的顺序入队。
-    final seen = <String>{};
-    final songs = [
-      for (final group in _resultGroups)
-        for (final hit in group.value)
-          if (hit.song case final song? when seen.add(song.id)) song,
-    ];
-    var playGroup = _resultGroups.indexWhere((group) => group.key == SearchType.song);
-    if (playGroup == -1 && songs.isNotEmpty) {
+    var playGroup = _resultGroups.indexWhere(
+      (group) => group.key == SearchType.song && group.value.any((hit) => hit.song != null),
+    );
+    if (playGroup == -1) {
       playGroup = _resultGroups.indexWhere((group) => group.value.any((hit) => hit.song != null));
     }
+    final hasSongs = playGroup != -1;
     final sections = <Widget>[
       if (_error case final error?)
         SliverToBoxAdapter(
@@ -491,8 +508,9 @@ class _SearchPageState extends State<SearchPage> {
     for (final (index, MapEntry(key: type, value: hits)) in _resultGroups.indexed) {
       final limit = type == SearchType.song ? _songOverviewLimit : _overviewLimit;
       final truncated = overview && hits.length > limit;
-      final showPlayAll = index == playGroup && songs.isNotEmpty;
+      final showPlayAll = index == playGroup && hasSongs;
       final useArrowHeader = overview && (type == SearchType.playlist || type == SearchType.video);
+      final count = truncated ? limit : hits.length;
       sections.addAll([
         if (type == SearchType.song || showPlayAll || useArrowHeader)
           SliverToBoxAdapter(
@@ -500,7 +518,7 @@ class _SearchPageState extends State<SearchPage> {
               padding: DesktopPageScope.bodyPadding(context, const EdgeInsets.symmetric(horizontal: 10)),
               child: MusicSectionHeader(
                 title: type.label,
-                onPlayAll: showPlayAll ? () => _playAll(songs) : null,
+                onPlayAll: showPlayAll ? _playAll : null,
                 playAllBusy: _playingAll,
                 onViewAll: overview && (type == SearchType.song || truncated) ? () => _selectType(type) : null,
                 viewAllTooltip: '查看全部${type.label}',
@@ -519,10 +537,20 @@ class _SearchPageState extends State<SearchPage> {
                   : null,
             ),
           ),
-        SliverList.builder(
-          itemCount: truncated ? limit : hits.length,
-          itemBuilder: (context, index) => _resultTile(context, type, hits[index], index, playback),
-        ),
+        // 单曲列表行高一致，使用原型行高跳过逐项测量，同时关闭无用的自动保活包装。
+        if (type == SearchType.song)
+          SliverPrototypeExtentList.builder(
+            prototypeItem: SongTile.prototype,
+            addAutomaticKeepAlives: false,
+            itemCount: count,
+            itemBuilder: (context, index) => _resultTile(context, type, hits[index], index, playback),
+          )
+        else
+          SliverList.builder(
+            addAutomaticKeepAlives: false,
+            itemCount: count,
+            itemBuilder: (context, index) => _resultTile(context, type, hits[index], index, playback),
+          ),
       ]);
     }
     if (_loadingMore || _moreError != null) {
@@ -532,6 +560,7 @@ class _SearchPageState extends State<SearchPage> {
       controller: _resultsScroll,
       child: CustomScrollView(
         controller: _resultsScroll,
+        scrollCacheExtent: const ScrollCacheExtent.pixels(500),
         slivers: [
           SliverPadding(
             padding: pageScrollPadding(
@@ -597,7 +626,9 @@ class _SearchPageState extends State<SearchPage> {
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          FavoriteButton(song: song, library: widget.library, compact: true),
+          FavoriteButton(
+            song: song, library: widget.library, compact: true, autoload: false, listen: false,
+          ),
           SongMenu(song: song, library: widget.library, player: widget.player, onDetails: open),
         ],
       ),

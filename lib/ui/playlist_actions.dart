@@ -172,6 +172,7 @@ class SongMenu extends StatelessWidget {
   @override
   Widget build(BuildContext context) => DiffuseMenuButton<_SongAction>(
     tooltip: '歌曲操作',
+    compact: true,
     onSelected: (action) => _handle(context, action),
     itemBuilder: (_) => [
       const DiffuseMenuItem(value: _SongAction.details, child: Text('歌曲详情')),

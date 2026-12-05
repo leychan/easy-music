@@ -41,6 +41,12 @@ class Song {
     this.collectedAt = 0,
   });
 
+  static final _singerSeparators = RegExp(r'[、,，&/]');
+  static final _audioExtension = RegExp(
+    r'\.(mp3|flac|wav|aac|m4a|ape)$',
+    caseSensitive: false,
+  );
+
   /// 本地文件和音频直链没有可写入酷狗收藏的歌曲标识。
   static Song? fromTrack(Track? track) {
     final hash = track?.kugouHash;
@@ -121,7 +127,7 @@ class Song {
       final joined = json['SingerName'] as String? ?? '';
       singers.addAll(
         joined
-            .split(RegExp(r'[、,，&/]'))
+            .split(_singerSeparators)
             .map((name) => name.trim())
             .where((name) => name.isNotEmpty),
       );
@@ -202,10 +208,7 @@ class Song {
     if (title.isEmpty) {
       title = _firstNonEmpty(audio, const ['songname', 'filename', 'name']);
     }
-    title = title.replaceFirst(
-      RegExp(r'\.(mp3|flac|wav|aac|m4a|ape)$', caseSensitive: false),
-      '',
-    );
+    title = title.replaceFirst(_audioExtension, '');
     final separator = title.indexOf(' - ');
     if (singers.isEmpty) {
       final artist = _firstNonEmpty(
@@ -376,13 +379,14 @@ class Playlist {
       ? originalCollectionId
       : globalCollectionId;
 
+  static final _collectionPattern = RegExp(r'^collection_3_(\d+)_(\d+)_\d+$');
+
   /// 云歌单只能按当前账号的 listid 读取，收藏别人的歌单需要查询原歌单。
   int? cloudListIdFor(int userid) {
     if (source == 2 || (creatorUserId > 0 && creatorUserId != userid)) {
       return null;
     }
-    final collection = RegExp(r'^collection_3_(\d+)_(\d+)_\d+$')
-        .firstMatch(trackCollectionId);
+    final collection = _collectionPattern.firstMatch(trackCollectionId);
     if (collection != null) {
       if (int.tryParse(collection[1]!) != userid) return null;
       final originalListId = int.tryParse(collection[2]!);

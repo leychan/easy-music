@@ -99,16 +99,28 @@ class Playback extends BaseAudioHandler {
   static const _toggleFavoriteAction = 'dev.easymusic.easy_music.TOGGLE_FAVORITE';
   static const _previousAction = 'dev.easymusic.easy_music.PREVIOUS';
   static const _exitAction = 'dev.easymusic.easy_music.EXIT';
+  static const _dirtyQueueSaveInterval = Duration(seconds: 5);
+  static const _foregroundProgressSaveInterval = Duration(seconds: 20);
+  static const _backgroundProgressSaveInterval = Duration(seconds: 45);
+  static const _minPeriodicSaveDelta = Duration(seconds: 5);
+  static const _positionSyncTolerance = Duration(milliseconds: 800);
   MediaItem? _publishedItem;
+  bool _hasPublishedState = false;
+  String? _publishedTrackId;
+  bool _publishedHasPrevious = false;
+  bool _publishedHasNext = false;
   bool _updatingQueue = false;
   bool _queueDirty = false;
   int _selectedIndex = 0;
   Duration _savedPosition = Duration.zero;
+  int? _lastSavedIndex;
+  Duration? _lastSavedPosition;
   String? _pendingOriginalTrackId;
   _SourceStart? _sourceStart;
   String? _lastPlayedId;
   Timer? _positionTimer;
   Timer? _progressSaveTimer;
+  Duration? _progressSaveInterval;
   bool _savingPeriodicProgress = false;
   bool _playbackUiVisible = true;
   bool _progressSavingEnabled = false;
@@ -177,6 +189,38 @@ class Playback extends BaseAudioHandler {
   bool get hasNext => _neighborIndex(1) != null || _continuation?.exhausted == false;
   bool get hasPrevious => _neighborIndex(-1) != null;
 
+  @visibleForTesting
+  Duration? get progressSaveInterval => _progressSaveInterval;
+
+  /// 过滤仅 `bufferedPosition` 增长导致的重复广播，避免频繁跨进程刷新 Android 媒体会话。
+  @visibleForTesting
+  static bool shouldPublishPlaybackState(
+    PlaybackState previous,
+    PlaybackState next,
+  ) {
+    if (previous.playing != next.playing ||
+        previous.processingState != next.processingState ||
+        previous.queueIndex != next.queueIndex ||
+        previous.repeatMode != next.repeatMode ||
+        previous.shuffleMode != next.shuffleMode ||
+        previous.speed != next.speed ||
+        previous.errorCode != next.errorCode ||
+        previous.errorMessage != next.errorMessage ||
+        !listEquals(previous.controls, next.controls) ||
+        !listEquals(
+          previous.androidCompactActionIndices,
+          next.androidCompactActionIndices,
+        ) ||
+        !setEquals(previous.systemActions, next.systemActions)) {
+      return true;
+    }
+    if (!previous.playing) {
+      return previous.updatePosition != next.updatePosition;
+    }
+    return (next.updatePosition - previous.position).abs() >=
+        _positionSyncTolerance;
+  }
+
   PlaybackUiState get uiState => _uiState(playbackState.value);
 
   // 进度条单独监听位置，播放页和按钮只在它们依赖的状态改变时更新。
@@ -237,6 +281,8 @@ class Playback extends BaseAudioHandler {
       _savedPosition = saved.position.isNegative
           ? Duration.zero
           : saved.position;
+      _lastSavedIndex = _selectedIndex;
+      _lastSavedPosition = _savedPosition;
       await _setSources(saved.tracks, _selectedIndex, _savedPosition);
       _publishQueue(saved.tracks);
     }
@@ -248,6 +294,7 @@ class Playback extends BaseAudioHandler {
     if (visible == _playbackUiVisible) return;
     _playbackUiVisible = visible;
     _updatePositionTimer();
+    _updateProgressSaveTimer();
     if (visible) _publishPosition();
   }
 
@@ -269,12 +316,23 @@ class Playback extends BaseAudioHandler {
   void _updateProgressSaveTimer() {
     if (_progressSavingEnabled &&
         (_queueDirty || (_playing && _processingState == audio.ProcessingState.ready))) {
-      _progressSaveTimer ??= Timer.periodic(
-        const Duration(seconds: 5), (_) => unawaited(_savePeriodicProgress()),
-      );
+      // 脏队列仍尽快补写；正常播放按前后台放宽兜底写盘间隔，减少后台唤醒与写盘。
+      final interval = _queueDirty
+          ? _dirtyQueueSaveInterval
+          : (_playbackUiVisible
+              ? _foregroundProgressSaveInterval
+              : _backgroundProgressSaveInterval);
+      if (_progressSaveTimer == null || _progressSaveInterval != interval) {
+        _progressSaveTimer?.cancel();
+        _progressSaveInterval = interval;
+        _progressSaveTimer = Timer.periodic(
+          interval, (_) => unawaited(_savePeriodicProgress()),
+        );
+      }
     } else {
       _progressSaveTimer?.cancel();
       _progressSaveTimer = null;
+      _progressSaveInterval = null;
     }
   }
 
@@ -287,7 +345,20 @@ class Playback extends BaseAudioHandler {
     if (tracks.value.isEmpty) return;
     _savingPeriodicProgress = true;
     try {
-      await _store.savePeriodicPosition(index, position);
+      final currentIndex = index;
+      // 后台分轨已停掉定时进度流，定期保存时按需拉一次实时位置。
+      final mixer = stemMixer;
+      final currentPosition = mixer?.active == true && !_playbackUiVisible
+          ? (await mixer!.snapshot()).position
+          : position;
+      if (_lastSavedIndex == currentIndex &&
+          _lastSavedPosition != null &&
+          (currentPosition - _lastSavedPosition!).abs() < _minPeriodicSaveDelta) {
+        return;
+      }
+      await _store.savePeriodicPosition(currentIndex, currentPosition);
+      _lastSavedIndex = currentIndex;
+      _lastSavedPosition = currentPosition;
     } on Exception catch (error) {
       debugPrint('Cannot save periodic playback position: ${error.runtimeType}');
     } finally {
@@ -1075,42 +1146,54 @@ class Playback extends BaseAudioHandler {
       _lastPlayedId = current.id;
       _rememberPlayed(current);
     }
-    playbackState.add(
-      PlaybackState(
-        controls: _mediaControls(playing, current),
-        androidCompactActionIndices: const [0, 1, 2],
-        systemActions: const {
-          MediaAction.seek,
-          MediaAction.skipToQueueItem,
-          MediaAction.setRepeatMode,
-          MediaAction.setShuffleMode,
-          MediaAction.setSpeed,
-        },
-        processingState: switch (state) {
-          // 切歌或重载音源时引擎可能短暂回到 idle。Android 会把 idle 当成
-          // 停止服务并移除媒体卡片，因此有当前曲目时保留会话，显式停止由 stop() 处理。
-          audio.ProcessingState.idle when Platform.isAndroid && current != null && playing =>
-            AudioProcessingState.loading,
-          audio.ProcessingState.idle when Platform.isAndroid && current != null &&
-              (offerResume || playbackState.value.processingState != AudioProcessingState.idle) =>
-            AudioProcessingState.ready,
-          audio.ProcessingState.idle => AudioProcessingState.idle,
-          audio.ProcessingState.loading => AudioProcessingState.loading,
-          audio.ProcessingState.buffering => AudioProcessingState.buffering,
-          audio.ProcessingState.ready => AudioProcessingState.ready,
-          audio.ProcessingState.completed => AudioProcessingState.completed,
-        },
-        playing: playing,
-        updatePosition: position,
-        bufferedPosition: _mixPlayback?.buffered ?? _player.bufferedPosition,
-        queueIndex: current == null ? null : index,
-        repeatMode: _repeatMode,
-        shuffleMode: _originalQueueOrder == null
-            ? AudioServiceShuffleMode.none
-            : AudioServiceShuffleMode.all,
-        speed: _player.speed,
-      ),
+    final nextState = PlaybackState(
+      controls: _mediaControls(playing, current),
+      androidCompactActionIndices: const [0, 1, 2],
+      systemActions: const {
+        MediaAction.seek,
+        MediaAction.skipToQueueItem,
+        MediaAction.setRepeatMode,
+        MediaAction.setShuffleMode,
+        MediaAction.setSpeed,
+      },
+      processingState: switch (state) {
+        // 切歌或重载音源时引擎可能短暂回到 idle。Android 会把 idle 当成
+        // 停止服务并移除媒体卡片，因此有当前曲目时保留会话，显式停止由 stop() 处理。
+        audio.ProcessingState.idle when Platform.isAndroid && current != null && playing =>
+          AudioProcessingState.loading,
+        audio.ProcessingState.idle when Platform.isAndroid && current != null &&
+            (offerResume || playbackState.value.processingState != AudioProcessingState.idle) =>
+          AudioProcessingState.ready,
+        audio.ProcessingState.idle => AudioProcessingState.idle,
+        audio.ProcessingState.loading => AudioProcessingState.loading,
+        audio.ProcessingState.buffering => AudioProcessingState.buffering,
+        audio.ProcessingState.ready => AudioProcessingState.ready,
+        audio.ProcessingState.completed => AudioProcessingState.completed,
+      },
+      playing: playing,
+      updatePosition: position,
+      bufferedPosition: _mixPlayback?.buffered ?? _player.bufferedPosition,
+      queueIndex: current == null ? null : index,
+      repeatMode: _repeatMode,
+      shuffleMode: _originalQueueOrder == null
+          ? AudioServiceShuffleMode.none
+          : AudioServiceShuffleMode.all,
+      speed: _player.speed,
     );
+    final nextTrackId = current?.id;
+    final nextHasPrevious = hasPrevious;
+    final nextHasNext = hasNext;
+    if (!_hasPublishedState ||
+        _publishedTrackId != nextTrackId ||
+        _publishedHasPrevious != nextHasPrevious ||
+        _publishedHasNext != nextHasNext ||
+        shouldPublishPlaybackState(playbackState.value, nextState)) {
+      _hasPublishedState = true;
+      _publishedTrackId = nextTrackId;
+      _publishedHasPrevious = nextHasPrevious;
+      _publishedHasNext = nextHasNext;
+      playbackState.add(nextState);
+    }
     _fadeInWhenReady();
     final continuation = _continuation;
     if (continuation != null && !continuation.failed &&
@@ -1470,8 +1553,13 @@ class Playback extends BaseAudioHandler {
           _store.appendQueue(session, appendFrom, originalOrder: _originalQueueOrder);
         }
         _queueDirty = false;
+        _lastSavedIndex = session.index;
+        _lastSavedPosition = session.position;
       } else if (tracks.value.isNotEmpty) {
-        _store.savePosition(index, savedPosition);
+        final currentIndex = index;
+        _store.savePosition(currentIndex, savedPosition);
+        _lastSavedIndex = currentIndex;
+        _lastSavedPosition = savedPosition;
       }
     } on Exception catch (error) {
       debugPrint('Cannot save playback session: ${error.runtimeType}');

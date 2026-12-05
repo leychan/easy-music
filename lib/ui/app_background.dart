@@ -35,12 +35,23 @@ class AppBackground extends StatelessWidget {
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => CustomPaint(
-    painter: _AppBackgroundPainter(
-      Theme.of(context).colorScheme,
-      BackgroundStyleScope.of(context),
-    ),
-    child: child,
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.passthrough,
+    children: [
+      // 静态弥散渐变隔离到独立绘制层，前景输入光标、加载动画等重绘不牵连全屏重画。
+      Positioned.fill(
+        child: RepaintBoundary(
+          child: CustomPaint(
+            isComplex: true,
+            painter: _AppBackgroundPainter(
+              Theme.of(context).colorScheme,
+              BackgroundStyleScope.of(context),
+            ),
+          ),
+        ),
+      ),
+      child,
+    ],
   );
 }
 

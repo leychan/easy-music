@@ -91,9 +91,10 @@ void main() {
     expect(updates.last.hasNext, isTrue);
   });
 
-  test('播放进度只在界面可见且订阅中定时刷新', () async {
+  test('播放进度只在界面可见且订阅中定时刷新，定期写盘按前后台切换间隔', () async {
     const refreshPeriod = Duration(milliseconds: 200);
-    const savePeriod = Duration(seconds: 5);
+    const foregroundSavePeriod = Duration(seconds: 20);
+    const backgroundSavePeriod = Duration(seconds: 45);
     final timers = <Duration, Timer>{};
     await runZoned(() async {
       final native = _NativePlayer();
@@ -109,7 +110,8 @@ void main() {
       await player.replaceTracks([track('current')]);
       await ready;
       expect(timers.containsKey(refreshPeriod), isFalse);
-      expect(timers[savePeriod]?.isActive, isTrue);
+      expect(timers[foregroundSavePeriod]?.isActive, isTrue);
+      expect(player.progressSaveInterval, foregroundSavePeriod);
 
       final positions = <Duration>[];
       final subscription = player.positionStream.listen(positions.add);
@@ -118,7 +120,9 @@ void main() {
 
       player.setPlaybackUiVisible(false);
       expect(timers[refreshPeriod]?.isActive, isFalse);
-      expect(timers[savePeriod]?.isActive, isTrue);
+      expect(timers[foregroundSavePeriod]?.isActive, isFalse);
+      expect(timers[backgroundSavePeriod]?.isActive, isTrue);
+      expect(player.progressSaveInterval, backgroundSavePeriod);
       final lastVisible = positions.last;
       await native.emit(index: 0, position: const Duration(milliseconds: 800));
       await Future<void>.delayed(Duration.zero);
@@ -127,6 +131,8 @@ void main() {
       player.setPlaybackUiVisible(true);
       await Future<void>.delayed(Duration.zero);
       expect(timers[refreshPeriod]?.isActive, isTrue);
+      expect(timers[backgroundSavePeriod]?.isActive, isFalse);
+      expect(timers[foregroundSavePeriod]?.isActive, isTrue);
       expect(positions.last, greaterThanOrEqualTo(const Duration(milliseconds: 800)));
 
       await subscription.cancel();
@@ -134,7 +140,8 @@ void main() {
       final paused = player.positionStream.listen(positions.add);
       await player.pause();
       expect(timers[refreshPeriod]?.isActive, isFalse);
-      expect(timers[savePeriod]?.isActive, isFalse);
+      expect(timers[foregroundSavePeriod]?.isActive, isFalse);
+      expect(timers[backgroundSavePeriod]?.isActive, isFalse);
       expect(store.read().position, greaterThanOrEqualTo(const Duration(milliseconds: 800)));
       await paused.cancel();
     }, zoneSpecification: ZoneSpecification(
@@ -142,6 +149,56 @@ void main() {
         return timers[period] = parent.createPeriodicTimer(zone, period, callback);
       },
     ));
+  });
+
+  test('仅 bufferedPosition 增长时跳过重复 playbackState 广播，位置跳变或暂停仍正常发布', () async {
+    final native = _NativePlayer();
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final player = Playback(store);
+    addTearDown(player.clearQueue);
+    await player.restore();
+    final ready = player.playbackState.firstWhere(
+      (state) => state.playing && state.processingState == AudioProcessingState.ready,
+    );
+    await player.replaceTracks([track('streamed')]);
+    await ready;
+
+    final emitted = <PlaybackState>[];
+    final subscription = player.playbackState.skip(1).listen(emitted.add);
+    addTearDown(subscription.cancel);
+
+    await native.emit(
+      index: 0,
+      buffered: const Duration(seconds: 2),
+      duration: const Duration(seconds: 30),
+    );
+    await native.emit(
+      index: 0,
+      buffered: const Duration(seconds: 5),
+      duration: const Duration(seconds: 30),
+    );
+    await native.emit(
+      index: 0,
+      buffered: const Duration(seconds: 9),
+      duration: const Duration(seconds: 30),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(emitted, isEmpty);
+
+    await native.emit(
+      index: 0,
+      position: const Duration(seconds: 3),
+      buffered: const Duration(seconds: 12),
+      duration: const Duration(seconds: 30),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(emitted, hasLength(1));
+    expect(emitted.single.updatePosition, greaterThanOrEqualTo(const Duration(seconds: 3)));
+
+    await player.pause();
+    await Future<void>.delayed(Duration.zero);
+    expect(emitted.last.playing, isFalse);
   });
 
   test('清空队列同时清掉播放状态和持久化数据，较早的整单请求不会恢复队列', () async {
@@ -831,18 +888,20 @@ class _NativePlayer {
     bool loading = false,
     int? errorCode,
     Duration position = Duration.zero,
+    Duration buffered = const Duration(seconds: 1),
+    Duration duration = const Duration(seconds: 1),
   }) async {
     _currentIndex = index;
-    _currentPosition = completed ? const Duration(seconds: 1) : position;
+    _currentPosition = completed ? duration : position;
     await _messenger.handlePlatformMessage(
       '$_eventPrefix.$_id',
       const StandardMethodCodec().encodeSuccessEnvelope({
         'processingState': completed ? 4 : (loading ? 1 : (errorCode == null ? 3 : 0)),
         'currentIndex': index,
         'updateTime': DateTime.now().millisecondsSinceEpoch,
-        'updatePosition': completed ? 1000000 : position.inMicroseconds,
-        'bufferedPosition': 1000000,
-        'duration': 1000000,
+        'updatePosition': completed ? duration.inMicroseconds : position.inMicroseconds,
+        'bufferedPosition': buffered.inMicroseconds,
+        'duration': duration.inMicroseconds,
         if (errorCode != null) ...{'errorCode': errorCode, 'errorMessage': 'Source error'},
       }),
       null,

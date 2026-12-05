@@ -920,6 +920,7 @@ class _SongListPageState extends State<SongListPage> {
   @override
   void initState() {
     super.initState();
+    if (widget.showFavoriteButton) unawaited(widget.library.loadFavorites());
     _load();
   }
 
@@ -967,14 +968,29 @@ class _SongListPageState extends State<SongListPage> {
     }
   }
 
-  Future<void> _completeSongCovers(List<Song> songs, int attempt) async {
-    // 先展示歌曲；封面只更新到发起查询时的那一版列表。
+  Future<void> _completeSongCovers(List<Song> targets, int attempt) async {
+    if (targets.isEmpty) return;
+    // 只为缺图的新增歌曲批量补齐封面，并按歌曲 ID 增量合并，避免二次全量扫描和无谓重建。
     try {
-      final completed = await widget.library.completeCovers(songs);
-      if (mounted && attempt == _loadAttempt && identical(_songs, songs) &&
-          !identical(completed, songs)) {
-        setState(() => _songs = completed);
+      final completed = await widget.library.completeCovers(targets);
+      if (!mounted || attempt != _loadAttempt || identical(completed, targets)) return;
+      final resolved = <String, String>{
+        for (final song in completed)
+          if (song.coverUrl().isNotEmpty) song.id: song.albumImage,
+      };
+      if (resolved.isEmpty) return;
+      var changed = false;
+      final next = <Song>[];
+      for (final song in _songs) {
+        final cover = resolved[song.id];
+        if (cover != null && song.coverUrl().isEmpty) {
+          changed = true;
+          next.add(song.withCover(cover));
+        } else {
+          next.add(song);
+        }
       }
+      if (changed) setState(() => _songs = next);
     } on Exception {
       // 单独的封面请求失败时继续显示歌曲。
     }
@@ -990,10 +1006,20 @@ class _SongListPageState extends State<SongListPage> {
 
   void _prefetch() {
     final scroll = _paginationScroll;
-    if (scroll == null || !scroll.hasClients || !scroll.position.hasContentDimensions ||
-        scroll.position.extentAfter > 160 || _moreFailed) {
+    if (scroll == null ||
+        _loading ||
+        _loadingMore ||
+        !_hasMore ||
+        _moreFailed ||
+        !scroll.hasClients ||
+        !scroll.position.hasContentDimensions) {
       return;
     }
+    // 刚进入列表未滚动时保持保守阈值；开始滚动后按可视区高度动态提前预加载下一页。
+    final threshold = scroll.position.pixels > 0
+        ? (scroll.position.viewportDimension * 0.55).clamp(180.0, 420.0)
+        : 160.0;
+    if (scroll.position.extentAfter > threshold) return;
     scheduleMicrotask(() {
       if (mounted) unawaited(_loadNextPage());
     });
@@ -1010,20 +1036,34 @@ class _SongListPageState extends State<SongListPage> {
     });
     try {
       final page = loadPage == null ? null : await loadPage(_nextPage);
-      final songs = page == null ? await load!() : _appendUniqueSongs(_songs, page.hits);
+      late final List<Song> updated;
+      late final List<Song> added;
+      if (page != null) {
+        final ids = {for (final song in _songs) song.id};
+        added = [for (final song in page.hits) if (ids.add(song.id)) song];
+        updated = added.isEmpty ? _songs : [..._songs, ...added];
+      } else {
+        final songs = await load!();
+        if (!mounted || attempt != _loadAttempt) return;
+        // 分页返回完整列表，旧条目可能仍用未补图的快照。
+        final covers = {
+          for (final song in _songs)
+            if (song.coverUrl().isNotEmpty) song.id: song.albumImage,
+        };
+        final existingIds = {for (final song in _songs) song.id};
+        updated = [
+          for (final song in songs)
+            if (covers[song.id] case final cover? when song.coverUrl().isEmpty)
+              song.withCover(cover)
+            else
+              song,
+        ];
+        added = [
+          for (final song in updated)
+            if (!existingIds.contains(song.id) && song.coverUrl().isEmpty) song,
+        ];
+      }
       if (!mounted || attempt != _loadAttempt) return;
-      // 分页返回完整列表，旧条目可能仍用未补图的快照。
-      final covers = {
-        for (final song in _songs)
-          if (song.coverUrl().isNotEmpty) song.id: song.albumImage,
-      };
-      final updated = [
-        for (final song in songs)
-          if (covers[song.id] case final cover? when song.coverUrl().isEmpty)
-            song.withCover(cover)
-          else
-            song,
-      ];
       setState(() {
         // 同一页重复返回时停止，避免滑到底后反复请求。
         _hasMore = (page?.hasMore ?? true) && updated.length > _songs.length;
@@ -1032,7 +1072,7 @@ class _SongListPageState extends State<SongListPage> {
         _loadingMore = false;
       });
       if (_hasMore) _prefetchAfterLayout();
-      unawaited(_completeSongCovers(updated, attempt));
+      unawaited(_completeSongCovers(added, attempt));
     } catch (_) {
       if (!mounted || attempt != _loadAttempt) return;
       setState(() {
@@ -1093,13 +1133,19 @@ class _SongListPageState extends State<SongListPage> {
 
   @override
   Widget build(BuildContext context) {
+    Widget buildPlaybackStream() => StreamBuilder<TrackPlayback>(
+      stream: widget.player.trackPlaybackStream,
+      initialData: widget.player.trackPlayback,
+      builder: (context, snapshot) => _buildBody(snapshot.requireData),
+    );
     final body = SafeArea(
       top: false,
-      child: StreamBuilder<TrackPlayback>(
-        stream: widget.player.trackPlaybackStream,
-        initialData: widget.player.trackPlayback,
-        builder: (context, snapshot) => _buildBody(snapshot.requireData),
-      ),
+      child: widget.showFavoriteButton
+          ? ListenableBuilder(
+              listenable: widget.library,
+              builder: (context, _) => buildPlaybackStream(),
+            )
+          : buildPlaybackStream(),
     );
     if (widget.headerBuilder != null) {
       return DesktopPageScope.active(context)
@@ -1149,78 +1195,114 @@ class _SongListPageState extends State<SongListPage> {
     final hasFooter = status == null && (_loadingMore || _moreFailed);
     // 收藏列表里的红心变化会改变列表内容，需要重新读取。
     final reloadFavorites = widget.reloadOnFavoriteChange || widget.playlist?.isDefault == true;
+    Widget buildSongTile(BuildContext context, int slot) {
+      final song = _songs[slot];
+      final selected = song.id == playback.trackId;
+      final playing = selected && playback.playing;
+      void details() => openCatalogHit(
+        context, CatalogHit.track(song), SearchType.song, widget.library, widget.player,
+      );
+      return SongTile(
+        song: song,
+        index: slot + 1,
+        selected: selected,
+        loading: _pendingSongId == song.id,
+        onTap: () => _play(song),
+        onPlay: () => _play(song),
+        onPause: playing ? () => runPlayerAction(context, () => widget.player.pauseTrack(song.id)) : null,
+        onLongPress: details,
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (widget.showFavoriteButton)
+              FavoriteButton(
+                song: song, library: widget.library, compact: true, autoload: false, listen: false,
+                onChanged: reloadFavorites ? _load : null,
+              ),
+            SongMenu(
+              song: song, library: widget.library, player: widget.player, onDetails: details,
+              playlist: widget.playlist,
+              onChanged: widget.playlist != null || reloadFavorites ? _load : null,
+            ),
+          ],
+        ),
+      );
+    }
+
+    final headerSliver = hasHeader
+        ? SliverToBoxAdapter(
+            child: headerBuilder != null
+                ? headerBuilder(context, playAll, _playbackBusy)
+                : Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      children: [
+                        if (widget.cover.isNotEmpty)
+                          Cover(url: widget.cover.replaceAll('{size}', '400'), size: 130),
+                        if (widget.description.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: Text(widget.description, textAlign: TextAlign.center),
+                          ),
+                      ],
+                    ),
+                  ),
+          )
+        : null;
+    // 歌曲主体使用原型行高并关闭无用自动保活，快速滑动时免去逐项高度测量。
+    final contentSliver = status != null
+        ? SliverToBoxAdapter(
+            child: Padding(padding: const EdgeInsets.symmetric(vertical: 32), child: status),
+          )
+        : SliverPrototypeExtentList.builder(
+            prototypeItem: SongTile.prototype,
+            addAutomaticKeepAlives: false,
+            itemCount: _songs.length,
+            itemBuilder: buildSongTile,
+          );
+    final footerSliver = hasFooter
+        ? SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Center(
+                child: _moreFailed
+                    ? TextButton(onPressed: _loadNextPage, child: const Text('重试加载更多'))
+                    : const CircularProgressIndicator(semanticsLabel: '正在加载更多歌曲'),
+              ),
+            ),
+          )
+        : null;
+    final horizontalInsets = insets.copyWith(top: 0, bottom: 0);
     return Scrollbar(
       controller: _paginationScroll,
-      child: ListView.builder(
+      child: CustomScrollView(
         controller: _paginationScroll,
-        padding: headerBuilder == null ? insets : EdgeInsets.only(bottom: insets.bottom),
-        itemCount: (status == null ? _songs.length : 1) +
-            (hasHeader ? 1 : 0) + (hasFooter ? 1 : 0),
-        itemBuilder: (context, index) {
-          if (hasHeader && index == 0) {
-            if (headerBuilder != null) return headerBuilder(context, playAll, _playbackBusy);
-            return Padding(
-              padding: const EdgeInsets.all(12),
-              child: Column(
-                children: [
-                  if (widget.cover.isNotEmpty)
-                    Cover(url: widget.cover.replaceAll('{size}', '400'), size: 130),
-                  if (widget.description.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 8),
-                      child: Text(widget.description, textAlign: TextAlign.center),
-                    ),
-                ],
-              ),
-            );
-          }
-          if (status != null) {
-            return Padding(padding: const EdgeInsets.symmetric(vertical: 32), child: status);
-          }
-          final slot = index - (hasHeader ? 1 : 0);
-          if (slot == _songs.length) {
-            return Padding(
-              padding: const EdgeInsets.all(16),
-              child: Center(child: _moreFailed
-                  ? TextButton(onPressed: _loadNextPage, child: const Text('重试加载更多'))
-                  : const CircularProgressIndicator(semanticsLabel: '正在加载更多歌曲')),
-            );
-          }
-          final song = _songs[slot];
-          final selected = song.id == playback.trackId;
-          final playing = selected && playback.playing;
-          void details() => openCatalogHit(
-            context, CatalogHit.track(song), SearchType.song, widget.library, widget.player,
-          );
-          final tile = SongTile(
-            song: song,
-            index: slot + 1,
-            selected: selected,
-            loading: _pendingSongId == song.id,
-            onTap: () => _play(song),
-            onPlay: () => _play(song),
-            onPause: playing ? () => runPlayerAction(context, () => widget.player.pauseTrack(song.id)) : null,
-            onLongPress: details,
-            trailing: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (widget.showFavoriteButton)
-                  FavoriteButton(
-                    song: song, library: widget.library, compact: true,
-                    onChanged: reloadFavorites ? _load : null,
+        scrollCacheExtent: const ScrollCacheExtent.pixels(500),
+        slivers: headerBuilder == null
+            ? [
+                SliverPadding(
+                  padding: insets,
+                  sliver: SliverMainAxisGroup(
+                    slivers: [
+                      ?headerSliver,
+                      contentSliver,
+                      ?footerSliver,
+                    ],
                   ),
-                SongMenu(
-                  song: song, library: widget.library, player: widget.player, onDetails: details,
-                  playlist: widget.playlist,
-                  onChanged: widget.playlist != null || reloadFavorites ? _load : null,
                 ),
+              ]
+            : [
+                ?headerSliver,
+                SliverPadding(
+                  padding: horizontalInsets.copyWith(bottom: hasFooter ? 0 : insets.bottom),
+                  sliver: contentSliver,
+                ),
+                if (footerSliver != null)
+                  SliverPadding(
+                    padding: EdgeInsets.only(bottom: insets.bottom),
+                    sliver: footerSliver,
+                  ),
               ],
-            ),
-          );
-          return headerBuilder == null
-              ? tile
-              : Padding(padding: insets.copyWith(top: 0, bottom: 0), child: tile);
-        },
       ),
     );
   }

@@ -6,15 +6,21 @@ import '../account/kugou/kugou_auth.dart';
 import '../music/music_library.dart';
 import '../music/song.dart';
 import '../player/track.dart';
+import 'compact_icon_button.dart';
 import 'music_toast.dart';
 
 /// 收藏状态由音乐库维护，任何一个红心的操作都会刷新其他入口。
-class FavoriteButton extends StatefulWidget {
+///
+/// 在长列表中可由页面层统一监听 [MusicLibrary] 并传入 `listen: false` 与 `autoload: false`，
+/// 让每行红心退化为无状态组件，消除滚动时频繁增删监听器与分配 State 的开销。
+class FavoriteButton extends StatelessWidget {
   const FavoriteButton({
     super.key,
     required this.library,
     required this.song,
     this.compact = false,
+    this.autoload = true,
+    this.listen = true,
     this.onChanged,
   });
 
@@ -24,13 +30,56 @@ class FavoriteButton extends StatefulWidget {
   final MusicLibrary library;
   final Song? song;
   final bool compact;
+  /// 长列表可由页面层统一预拉取收藏，避免每条歌曲滑入视口时都重复触发。
+  final bool autoload;
+  /// 独立入口默认自行监听音乐库；由外层列表统一监听时可关闭以省去每行订阅。
+  final bool listen;
   final VoidCallback? onChanged;
 
   @override
-  State<FavoriteButton> createState() => _FavoriteButtonState();
+  Widget build(BuildContext context) {
+    final current = song;
+    if (current == null || current.hash.isEmpty) return const SizedBox.shrink();
+    if (!listen) {
+      return _FavoriteButtonView(
+        library: library,
+        song: current,
+        liked: library.isFavorite(current),
+        busy: library.favoriteBusy(current),
+        compact: compact,
+        onChanged: onChanged,
+      );
+    }
+    return _ListeningFavoriteButton(
+      library: library,
+      song: current,
+      compact: compact,
+      autoload: autoload,
+      onChanged: onChanged,
+    );
+  }
 }
 
-class _FavoriteButtonState extends State<FavoriteButton> {
+class _ListeningFavoriteButton extends StatefulWidget {
+  const _ListeningFavoriteButton({
+    required this.library,
+    required this.song,
+    required this.compact,
+    required this.autoload,
+    this.onChanged,
+  });
+
+  final MusicLibrary library;
+  final Song song;
+  final bool compact;
+  final bool autoload;
+  final VoidCallback? onChanged;
+
+  @override
+  State<_ListeningFavoriteButton> createState() => _ListeningFavoriteButtonState();
+}
+
+class _ListeningFavoriteButtonState extends State<_ListeningFavoriteButton> {
   late ({bool liked, bool busy}) _favorite;
 
   @override
@@ -38,28 +87,26 @@ class _FavoriteButtonState extends State<FavoriteButton> {
     super.initState();
     _favorite = _readFavorite();
     widget.library.addListener(_favoriteChanged);
-    if (widget.song != null) unawaited(widget.library.loadFavorites());
+    if (widget.autoload) unawaited(widget.library.loadFavorites());
   }
 
   @override
-  void didUpdateWidget(covariant FavoriteButton oldWidget) {
+  void didUpdateWidget(covariant _ListeningFavoriteButton oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.library != widget.library) {
       oldWidget.library.removeListener(_favoriteChanged);
       widget.library.addListener(_favoriteChanged);
     }
     _favorite = _readFavorite();
-    if (widget.song != null && (oldWidget.song == null || oldWidget.library != widget.library)) {
+    if (widget.autoload && (oldWidget.library != widget.library || !oldWidget.autoload)) {
       unawaited(widget.library.loadFavorites());
     }
   }
 
-  ({bool liked, bool busy}) _readFavorite() {
-    final song = widget.song;
-    return song == null
-        ? (liked: false, busy: false)
-        : (liked: widget.library.isFavorite(song), busy: widget.library.favoriteBusy(song));
-  }
+  ({bool liked, bool busy}) _readFavorite() => (
+    liked: widget.library.isFavorite(widget.song),
+    busy: widget.library.favoriteBusy(widget.song),
+  );
 
   void _favoriteChanged() {
     final next = _readFavorite();
@@ -72,40 +119,75 @@ class _FavoriteButtonState extends State<FavoriteButton> {
     super.dispose();
   }
 
-  Future<void> _toggle(Song song, bool liked) async {
+  @override
+  Widget build(BuildContext context) => _FavoriteButtonView(
+    library: widget.library,
+    song: widget.song,
+    liked: _favorite.liked,
+    busy: _favorite.busy,
+    compact: widget.compact,
+    onChanged: widget.onChanged,
+  );
+}
+
+class _FavoriteButtonView extends StatelessWidget {
+  const _FavoriteButtonView({
+    required this.library,
+    required this.song,
+    required this.liked,
+    required this.busy,
+    required this.compact,
+    this.onChanged,
+  });
+
+  final MusicLibrary library;
+  final Song song;
+  final bool liked;
+  final bool busy;
+  final bool compact;
+  final VoidCallback? onChanged;
+
+  Future<void> _toggle(BuildContext context) async {
     try {
-      await widget.library.toggleFavorite(song, favorite: !liked);
-      if (!mounted) return;
-      widget.onChanged?.call();
+      await library.toggleFavorite(song, favorite: !liked);
+      if (!context.mounted) return;
+      onChanged?.call();
     } on KugouFailure catch (error) {
-      if (mounted) showMusicNotice(context, error.message);
+      if (context.mounted) showMusicNotice(context, error.message);
     } catch (_) {
-      if (mounted) showMusicNotice(context, '收藏操作失败，请稍后重试。');
+      if (context.mounted) showMusicNotice(context, '收藏操作失败，请稍后重试。');
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final song = widget.song;
-    if (song == null || song.hash.isEmpty) return const SizedBox.shrink();
-    final (liked: liked, busy: busy) = _favorite;
+    final icon = busy
+        ? const SizedBox.square(
+            dimension: 16,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          )
+        : Icon(
+            liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+            size: 20,
+            color: liked ? Theme.of(context).colorScheme.primary : null,
+          );
+    final tooltip = liked ? '取消收藏' : '收藏歌曲';
+    final onPressed = busy ? null : () => unawaited(_toggle(context));
+    if (compact) {
+      return CompactIconButton(
+        tooltip: tooltip,
+        size: 34,
+        iconSize: 20,
+        selected: liked,
+        onPressed: onPressed,
+        icon: icon,
+      );
+    }
     return IconButton(
-      tooltip: liked ? '取消收藏' : '收藏歌曲',
+      tooltip: tooltip,
       isSelected: liked,
-      style: widget.compact ? IconButton.styleFrom(
-        minimumSize: const Size.square(34),
-        padding: const EdgeInsets.all(8),
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      ) : null,
-      onPressed: busy ? null : () => _toggle(song, liked),
-      icon: busy ? const SizedBox.square(
-        dimension: 16,
-        child: CircularProgressIndicator(strokeWidth: 2),
-      ) : Icon(
-        liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-        size: 20,
-        color: liked ? Theme.of(context).colorScheme.primary : null,
-      ),
+      onPressed: onPressed,
+      icon: icon,
     );
   }
 }

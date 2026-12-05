@@ -88,13 +88,20 @@ class _ArtistPageState extends State<ArtistPage> {
     _portraits = _loadPortraits(artist.id);
   }
 
+  int _portraitCacheWidth(BuildContext context) =>
+      (MediaQuery.sizeOf(context).width * MediaQuery.devicePixelRatioOf(context))
+          .ceil()
+          .clamp(240, 1440);
+
   Future<List<String>> _loadPortraits(String id) async {
     final photos = await widget.library.artistImages(id);
+    if (!mounted) return const [];
+    final cacheWidth = _portraitCacheWidth(context);
     for (var index = 0; index < photos.length && mounted; index++) {
-      // 等到首张可用大图解码后再显示页头照片，坏图就继续试下一张。
+      // 等到首张可用大图按屏幕宽度降采样解码后再显示，避免原图挤掉列表缩略图缓存。
       var failed = false;
       await precacheImage(
-        NetworkImage(photos[index]),
+        ResizeImage.resizeIfNeeded(cacheWidth, null, NetworkImage(photos[index])),
         context,
         onError: (_, _) => failed = true,
       );
@@ -219,10 +226,15 @@ class _ArtistPortrait extends StatelessWidget {
       ),
     );
 
+    final cacheWidth =
+        (MediaQuery.sizeOf(context).width * MediaQuery.devicePixelRatioOf(context))
+            .ceil()
+            .clamp(240, 1440);
     Widget image(String url) => url.isEmpty
         ? const SizedBox.shrink()
         : Image.network(
             url,
+            cacheWidth: cacheWidth,
             fit: BoxFit.cover,
             alignment: const Alignment(0, -0.45),
             excludeFromSemantics: true,
@@ -328,22 +340,43 @@ class _ArtistCarousel extends StatefulWidget {
   State<_ArtistCarousel> createState() => _ArtistCarouselState();
 }
 
-class _ArtistCarouselState extends State<_ArtistCarousel> {
+class _ArtistCarouselState extends State<_ArtistCarousel>
+    with WidgetsBindingObserver {
   final _pages = PageController(initialPage: 1, keepPage: false);
   Timer? _advance;
   bool _autoPlay = false;
+  bool _isCurrent = true;
+  bool _reduceMotion = false;
   int _index = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final isCurrent = ModalRoute.isCurrentOf(context) ?? true;
-    _autoPlay = isCurrent && !MediaQuery.disableAnimationsOf(context);
+    _isCurrent = ModalRoute.isCurrentOf(context) ?? true;
+    _reduceMotion = MediaQuery.disableAnimationsOf(context);
+    _updateAutoPlay();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) => _updateAutoPlay();
+
+  void _updateAutoPlay() {
+    // 切后台或熄屏时暂停自动轮播，避免后台每 5 秒唤醒驱动翻页动画。
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    final appActive = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    _autoPlay = _isCurrent && !_reduceMotion && appActive;
     _scheduleAdvance();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _advance?.cancel();
     _pages.dispose();
     super.dispose();

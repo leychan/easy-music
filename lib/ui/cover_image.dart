@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
@@ -17,7 +19,11 @@ class CoverImage extends ImageProvider<CoverImage> {
 
   final String url;
   static final _disk = _CoverDiskCache();
-  static final _client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+  static final _client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 10)
+    ..maxConnectionsPerHost = _maxConcurrentDownloads;
+  static const _maxConcurrentDownloads = 6;
+  static final _downloadGate = _DownloadGate(_maxConcurrentDownloads);
   static final _downloads = <String, Future<(Uint8List, bool)>>{};
 
   @override
@@ -59,7 +65,7 @@ class CoverImage extends ImageProvider<CoverImage> {
 
   static Future<(Uint8List, bool)> _downloadOnce(String url) async {
     if (_downloads[url] case final pending?) return pending;
-    final request = _download(url);
+    final request = _downloadGate.run(() => _download(url));
     _downloads[url] = request;
     try {
       return await request;
@@ -88,6 +94,30 @@ class CoverImage extends ImageProvider<CoverImage> {
   int get hashCode => url.hashCode;
 }
 
+class _DownloadGate {
+  _DownloadGate(this._limit);
+
+  final int _limit;
+  int _active = 0;
+  final _waiting = Queue<Completer<void>>();
+
+  /// 限制快速滑动时的并发下载数，避免瞬间建连过多和集中解码引起掉帧。
+  Future<T> run<T>(Future<T> Function() task) async {
+    if (_active >= _limit) {
+      final ticket = Completer<void>();
+      _waiting.add(ticket);
+      await ticket.future;
+    }
+    _active++;
+    try {
+      return await task();
+    } finally {
+      _active--;
+      if (_waiting.isNotEmpty) _waiting.removeFirst().complete();
+    }
+  }
+}
+
 class _CoverDiskCache {
   static const _freshFor = Duration(days: 7);
   static const _maxImageBytes = 2 * 1024 * 1024;
@@ -96,7 +126,9 @@ class _CoverDiskCache {
   final _writes = Lock();
   final _pendingPaths = <String>{};
   late final Future<Directory?> _directory = _open();
-  int _bytesSinceTrim = _trimAfterBytes;
+  // 冷启动不卡在首张封面写盘时全目录扫盘，累积写入满阈值后再后台清理。
+  int _bytesSinceTrim = 0;
+  bool _trimming = false;
 
   Future<Directory?> _open() async {
     try {
@@ -138,9 +170,10 @@ class _CoverDiskCache {
           if (await temporary.exists()) await temporary.delete();
         }
         _bytesSinceTrim += bytes.length;
-        if (_bytesSinceTrim >= _trimAfterBytes) {
-          await _trim(file.parent);
+        if (_bytesSinceTrim >= _trimAfterBytes && !_trimming) {
           _bytesSinceTrim = 0;
+          _trimming = true;
+          unawaited(_trimInBackground(file.parent.path));
         }
       });
     } on FileSystemException {
@@ -150,14 +183,40 @@ class _CoverDiskCache {
     }
   }
 
-  Future<void> _trim(Directory directory) async {
-    // 留出一批写入的空间，避免每张封面都遍历目录。
-    final files = <(File, FileStat)>[];
-    var total = 0;
-    await for (final entry in directory.list(followLinks: false)) {
-      if (entry is! File) continue;
+  Future<void> _trimInBackground(String directoryPath) async {
+    try {
+      await Isolate.run(
+        () => _trimDirectory(directoryPath, _maxDiskBytes, _trimAfterBytes),
+      );
+    } on Object {
+      // 后台清理失败不影响前台封面展示。
+    } finally {
+      _trimming = false;
+    }
+  }
+}
+
+/// 在后台 Isolate 扫描并按修改时间淘汰旧封面，避免主线程处理数千次 stat 回调。
+Future<void> _trimDirectory(
+  String directoryPath,
+  int maxDiskBytes,
+  int trimAfterBytes,
+) async {
+  final directory = Directory(directoryPath);
+  if (!await directory.exists()) return;
+  final files = <(File, FileStat)>[];
+  var total = 0;
+  final stalePartBefore = DateTime.now().subtract(const Duration(minutes: 5));
+  await for (final entry in directory.list(followLinks: false)) {
+    if (entry is! File) continue;
+    try {
       if (entry.path.endsWith('.part')) {
-        await entry.delete();
+        // 只清掉残留的过期临时文件，避免误删前台正在写入的封面。
+        final stat = await entry.stat();
+        if (stat.type == FileSystemEntityType.file &&
+            stat.modified.isBefore(stalePartBefore)) {
+          await entry.delete();
+        }
         continue;
       }
       if (!entry.path.endsWith('.cover')) continue;
@@ -165,13 +224,20 @@ class _CoverDiskCache {
       if (stat.type != FileSystemEntityType.file) continue;
       files.add((entry, stat));
       total += stat.size;
+    } on FileSystemException {
+      // 文件可能正被并发覆盖或已被移除，直接忽略。
     }
-    if (total <= _maxDiskBytes - _trimAfterBytes) return;
-    files.sort((a, b) => a.$2.modified.compareTo(b.$2.modified));
-    for (final (file, stat) in files) {
+  }
+  final target = maxDiskBytes - trimAfterBytes;
+  if (total <= target) return;
+  files.sort((a, b) => a.$2.modified.compareTo(b.$2.modified));
+  for (final (file, stat) in files) {
+    try {
       await file.delete();
       total -= stat.size;
-      if (total <= _maxDiskBytes - _trimAfterBytes) break;
+    } on FileSystemException {
+      // 并发删除时继续清理下一条。
     }
+    if (total <= target) break;
   }
 }

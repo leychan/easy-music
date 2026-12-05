@@ -481,10 +481,15 @@ class MusicLibrary extends ChangeNotifier {
     if (song.albumAudioId > 0) yield 'album-audio:${song.albumAudioId}';
   }
 
-  bool isFavorite(Song song) => _ownsFavorites(_favoriteOwner) &&
-      _songKeys(song).any(_favoriteSongs.containsKey);
+  bool isFavorite(Song song) {
+    if (!_ownsFavorites(_favoriteOwner) || _favoriteSongs.isEmpty) return false;
+    // 热点查询：列表每行都会检查，直接查表避免构造 sync* 迭代器。
+    if (_favoriteSongs.containsKey(song.id.toUpperCase())) return true;
+    return song.albumAudioId > 0 &&
+        _favoriteSongs.containsKey('album-audio:${song.albumAudioId}');
+  }
 
-  bool favoriteBusy(Song song) =>
+  bool favoriteBusy(Song song) => _favoriteRequests.isNotEmpty &&
       _favoriteRequests.containsKey((_favoriteScope(_account.session), song.id.toUpperCase()));
 
   Future<Playlist> _readLikedPlaylist(KugouMusicApi api, (int, String) scope) async {

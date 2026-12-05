@@ -73,6 +73,61 @@ void main() {
     expect(await decodedWidth(ResizeImage(provider, width: 8)), 8);
     expect(requests, 1);
   });
+
+  test('并发加载多张新封面时限制同时下载数', () async {
+    final directory = await Directory.systemTemp.createTemp('easy-music-cover-limit');
+    addTearDown(() => directory.delete(recursive: true));
+    const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(pathProvider, (_) async => directory.path);
+    addTearDown(() => messenger.setMockMethodCallHandler(pathProvider, null));
+
+    final recorder = ui.PictureRecorder();
+    ui.Canvas(recorder).drawPaint(ui.Paint()..color = const ui.Color(0xFF335577));
+    final picture = recorder.endRecording();
+    final image = picture.toImageSync(4, 4);
+    final png = (await image.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
+    image.dispose();
+    picture.dispose();
+
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    var inFlight = 0;
+    var peakInFlight = 0;
+    server.listen((request) async {
+      inFlight++;
+      if (inFlight > peakInFlight) peakInFlight = inFlight;
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      request.response.headers.contentType = ContentType('image', 'png');
+      request.response.add(png);
+      await request.response.close();
+      inFlight--;
+    });
+
+    Future<void> load(int index) {
+      final completer = Completer<void>();
+      final stream = CoverImage('http://127.0.0.1:${server.port}/limit-$index.png')
+          .resolve(ImageConfiguration.empty);
+      late ImageStreamListener listener;
+      listener = ImageStreamListener((info, _) {
+        info.dispose();
+        stream.removeListener(listener);
+        if (!completer.isCompleted) completer.complete();
+      }, onError: (error, stack) {
+        stream.removeListener(listener);
+        if (!completer.isCompleted) completer.completeError(error, stack);
+      });
+      stream.addListener(listener);
+      return completer.future.timeout(const Duration(seconds: 5));
+    }
+
+    await HttpOverrides.runWithHttpOverrides(
+      () => Future.wait([for (var i = 0; i < 12; i++) load(i)]),
+      _LoopbackHttpOverrides(),
+    );
+    expect(peakInFlight, lessThanOrEqualTo(6));
+    expect(peakInFlight, greaterThan(1));
+  });
 }
 
 class _LoopbackHttpOverrides extends HttpOverrides {}

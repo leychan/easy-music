@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
 
 import 'package:audio_service/audio_service.dart' show AudioServiceRepeatMode;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:sqlite3/sqlite3.dart';
 
 import '../music/song.dart' show resolveCoverUrl;
@@ -33,7 +35,10 @@ class ListeningCount {
 class SessionStore {
   SessionStore(String path) : _path = path, _database = sqlite3.open(path) {
     try {
-      _database.execute('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+      // 开启 WAL 并配置短暂 busy_timeout，避免后台定期写盘与前台写队列瞬间撞锁报错。
+      _database.execute(
+        'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 500;',
+      );
       final version = _database.select('PRAGMA user_version').single['user_version'] as int;
       if (version < 2) _migrate();
     } catch (_) {
@@ -124,7 +129,13 @@ class SessionStore {
   final Database _database;
   final String _path;
   int? _positionRevision;
+  _PeriodicPositionWriter? _periodicWriter;
+  int _periodicWriterStartCount = 0;
+  bool _closed = false;
   static const _historyLimit = 100;
+
+  @visibleForTesting
+  int get periodicWriterStartCount => _periodicWriterStartCount;
 
   String? readPreference(String name) =>
       _database.select('SELECT value FROM app_preferences WHERE name = ?', [name])
@@ -260,6 +271,7 @@ class SessionStore {
   }
 
   Future<void> savePeriodicPosition(int index, Duration position) async {
+    if (_closed) return;
     final path = _path;
     if (path == ':memory:' || path.isEmpty) {
       savePosition(index, position);
@@ -270,20 +282,21 @@ class SessionStore {
         .firstOrNull?['revision'] as int?;
     if (revision == null) return;
     final milliseconds = position.inMilliseconds;
-    await Isolate.run(() => _writePeriodicPosition(path, index, milliseconds, revision));
-  }
-
-  static void _writePeriodicPosition(String path, int index, int milliseconds, int revision) {
-    final database = sqlite3.open(path, mode: OpenMode.readWrite);
+    // 复用单个后台写入 Isolate 与数据库连接，避免每轮定时保存都新建线程并开关 SQLite。
+    var writer = _periodicWriter;
+    if (writer == null || writer.closed) {
+      writer = _PeriodicPositionWriter(path);
+      _periodicWriter = writer;
+      _periodicWriterStartCount++;
+    }
     try {
-      database.execute('PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 50;');
-      // 更晚的暂停、跳转或换队列会推进版本，旧定时任务不能覆盖它。
-      database.execute(
-        'UPDATE playback SET queue_index = ?, position_ms = ? WHERE singleton = 1 AND revision = ?',
-        [index, milliseconds, revision],
-      );
-    } finally {
-      database.close();
+      await writer.write(index, milliseconds, revision);
+    } catch (_) {
+      if (identical(_periodicWriter, writer)) {
+        _periodicWriter = null;
+      }
+      writer.close();
+      rethrow;
     }
   }
 
@@ -435,5 +448,143 @@ class SessionStore {
     );
   }
 
-  void close() => _database.close();
+  void close() {
+    _closed = true;
+    _periodicWriter?.close();
+    _periodicWriter = null;
+    _database.close();
+  }
+}
+
+/// 复用单一后台 Isolate 持久连接写定期进度，减少线程创建和 SQLite 反复开关开销。
+class _PeriodicPositionWriter {
+  _PeriodicPositionWriter(this._path) {
+    _responses.listen(_onMessage);
+    _ready = _start();
+  }
+
+  final String _path;
+  final _responses = ReceivePort();
+  final _pending = <int, Completer<void>>{};
+  late final Future<SendPort> _ready;
+  SendPort? _commands;
+  int _nextSeq = 0;
+  bool _closed = false;
+
+  bool get closed => _closed;
+
+  Future<SendPort> _start() async {
+    final handshake = Completer<SendPort>();
+    _handshake = handshake;
+    await Isolate.spawn(
+      _workerEntry,
+      (_path, _responses.sendPort),
+      debugName: 'EasyMusicPeriodicProgressWriter',
+    );
+    final port = await handshake.future;
+    if (_closed) {
+      port.send(null);
+      throw StateError('Periodic writer closed');
+    }
+    _commands = port;
+    return port;
+  }
+
+  Completer<SendPort>? _handshake;
+
+  void _onMessage(dynamic message) {
+    if (message is SendPort) {
+      final handshake = _handshake;
+      _handshake = null;
+      if (handshake != null && !handshake.isCompleted) {
+        handshake.complete(message);
+      }
+      return;
+    }
+    if (message is (int, String?)) {
+      final (seq, error) = message;
+      if (seq == 0 && error != null) {
+        final handshake = _handshake;
+        _handshake = null;
+        if (handshake != null && !handshake.isCompleted) {
+          handshake.completeError(Exception(error));
+        }
+        return;
+      }
+      final completer = _pending.remove(seq);
+      if (completer == null || completer.isCompleted) return;
+      if (error == null) {
+        completer.complete();
+      } else {
+        completer.completeError(Exception(error));
+      }
+    }
+  }
+
+  Future<void> write(int index, int milliseconds, int revision) async {
+    if (_closed) return;
+    final port = _commands ?? await _ready;
+    if (_closed) return;
+    final seq = ++_nextSeq;
+    final completer = Completer<void>();
+    _pending[seq] = completer;
+    port.send((seq, index, milliseconds, revision));
+    await completer.future;
+  }
+
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    final handshake = _handshake;
+    _handshake = null;
+    if (handshake != null && !handshake.isCompleted) {
+      handshake.completeError(StateError('Periodic writer closed'));
+    }
+    _commands?.send(null);
+    _commands = null;
+    for (final completer in _pending.values) {
+      if (!completer.isCompleted) completer.complete();
+    }
+    _pending.clear();
+    _responses.close();
+  }
+
+  static void _workerEntry((String, SendPort) init) {
+    final (path, reply) = init;
+    final inbox = ReceivePort();
+    Database? database;
+    PreparedStatement? update;
+    try {
+      database = sqlite3.open(path, mode: OpenMode.readWrite);
+      database.execute('PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 500;');
+      // 更晚的暂停、跳转或换队列会推进版本，旧定时任务不能覆盖它。
+      update = database.prepare(
+        'UPDATE playback SET queue_index = ?, position_ms = ? WHERE singleton = 1 AND revision = ?',
+      );
+    } catch (error) {
+      update?.close();
+      database?.close();
+      inbox.close();
+      reply.send((0, error.toString()));
+      return;
+    }
+    reply.send(inbox.sendPort);
+    inbox.listen((message) {
+      if (message == null) {
+        update?.close();
+        database?.close();
+        inbox.close();
+        return;
+      }
+      if (message is (int, int, int, int)) {
+        final (seq, index, milliseconds, revision) = message;
+        try {
+          update!.execute([index, milliseconds, revision]);
+          reply.send((seq, null));
+        } catch (error) {
+          reply.send((seq, error.toString()));
+        }
+      }
+    });
+  }
 }

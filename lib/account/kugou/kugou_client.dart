@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show HandshakeException;
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
@@ -15,11 +16,13 @@ import 'signature.dart';
 /// 对应 KuGouMusicApi 的 `util/request.js`：每个请求都要带上设备标识、
 /// 时间戳和签名，否则服务端返回的状态码无法用于判断业务结果。
 class KugouClient {
-  KugouClient(this.device, {http.Client? client})
-    : _client = client ?? http.Client();
+  KugouClient(this.device, {http.Client? client, bool? offloadLargeDecode})
+    : _client = client ?? http.Client(),
+      _offloadLargeDecode = offloadLargeDecode ?? client == null;
 
   final KugouDevice device;
   final http.Client _client;
+  final bool _offloadLargeDecode;
 
   /// 当前登录信息。设置后所有请求都会带上 `token`/`userid`，
   /// 未登录时保持 null 也能访问搜索、取播放地址等公开接口。
@@ -366,27 +369,35 @@ class KugouClient {
     return '无法连接酷狗服务器，请检查网络设置。';
   }
 
-  Map<String, dynamic> _decode(http.Response response) {
-    // 先解 JSON 再看状态码：酷狗会把有意义的业务结果塞进 5xx 响应，
-    // 例如「手机号绑了多个账号」就是 HTTP 502 + error_code 34175。
-    // 先按状态码失败会把这类结果连同 info_list 一起丢掉。
-    Object? decoded;
-    var parsed = false;
+  /// 大体积响应（如搜索分页、歌单列表）移到后台 Isolate 解码，避免阻塞滑动帧。
+  static const _isolateDecodeThreshold = 16 * 1024;
+
+  static Map<String, dynamic>? _decodeJsonBytes(Uint8List bytes) {
     try {
-      var body = utf8.decode(response.bodyBytes).trim();
+      var body = utf8.decode(bytes).trim();
       // 综合搜索有时会在 JSON 外加上酷狗的响应标记。
       const start = '<!--KG_TAG_RES_START-->';
       const end = '<!--KG_TAG_RES_END-->';
       if (body.startsWith(start) && body.endsWith(end)) {
         body = body.substring(start.length, body.length - end.length);
       }
-      decoded = jsonDecode(body);
-      parsed = decoded is Map<String, dynamic>;
+      final decoded = jsonDecode(body);
+      return decoded is Map<String, dynamic> ? decoded : null;
     } on FormatException {
-      parsed = false;
+      return null;
     }
+  }
 
-    if (parsed) return decoded as Map<String, dynamic>;
+  Future<Map<String, dynamic>> _decode(http.Response response) async {
+    // 先解 JSON 再看状态码：酷狗会把有意义的业务结果塞进 5xx 响应，
+    // 例如「手机号绑了多个账号」就是 HTTP 502 + error_code 34175。
+    // 先按状态码失败会把这类结果连同 info_list 一起丢掉。
+    final bytes = response.bodyBytes;
+    final decoded = _offloadLargeDecode && bytes.length >= _isolateDecodeThreshold
+        ? await Isolate.run(() => _decodeJsonBytes(bytes))
+        : _decodeJsonBytes(bytes);
+
+    if (decoded != null) return decoded;
 
     if (response.statusCode >= 500) {
       throw const KugouFailure('酷狗服务器暂时不可用，请稍后重试。');

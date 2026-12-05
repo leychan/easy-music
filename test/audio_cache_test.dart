@@ -307,4 +307,25 @@ void main() {
     cache = await AudioCache.open(directory, store);
     expect(cache.usage.value, (limitMiB: 0, bytes: 0, tracks: 0));
   });
+
+  test('P1-4: 流式分块写入在完整提交前不重复触发 usage 通知', () async {
+    final payload = List<int>.filled(700 * 1024, 7);
+    serve = (request) async {
+      request.response.headers.contentType = ContentType('audio', 'mpeg');
+      request.response.contentLength = payload.length;
+      request.response.add(payload);
+      await request.response.close();
+    };
+    var notifications = 0;
+    void onUsage() => notifications++;
+    cache.usage.addListener(onUsage);
+    addTearDown(() => cache.usage.removeListener(onUsage));
+
+    final song = track('batch-usage');
+    expect(await read(await response(song)), payload);
+    await waitForTracks(1);
+
+    expect(cache.usage.value, (limitMiB: 512, bytes: payload.length, tracks: 1));
+    expect(notifications, 1);
+  });
 }

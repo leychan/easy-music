@@ -12,6 +12,7 @@ class Cover extends StatelessWidget {
     this.size,
     this.radius = 8,
     this.icon = Icons.music_note_rounded,
+    this.urlResolved = false,
   }) : _isThumbnail = false;
 
   /// 固定大小的列表封面按屏幕实际像素宽度解码。
@@ -21,45 +22,55 @@ class Cover extends StatelessWidget {
     required double this.size,
     this.radius = 8,
     this.icon = Icons.music_note_rounded,
+    this.urlResolved = false,
   }) : _isThumbnail = true;
 
   final String url;
   final double? size;
   final double radius;
   final IconData icon;
+  /// 调用方已通过 `resolveCoverUrl` / `song.coverUrl` 规范化地址时跳过重复解析。
+  final bool urlResolved;
   final bool _isThumbnail;
 
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final image = resolveCoverUrl(url);
-    final placeholder = ColoredBox(
-      color: theme.colorScheme.surfaceContainerHighest,
+  Widget _placeholder(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return ColoredBox(
+      color: colors.surfaceContainerHighest,
       child: Center(
         child: Icon(
           icon,
           size: (size ?? 40) * 0.45,
-          color: theme.colorScheme.onSurfaceVariant,
+          color: colors.onSurfaceVariant,
         ),
       ),
     );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final image = urlResolved ? url : resolveCoverUrl(url);
     return ClipRRect(
       borderRadius: BorderRadius.circular(radius),
       child: SizedBox(
         width: size,
         height: size,
         child: image.isEmpty
-            ? placeholder
+            ? _placeholder(context)
             : Image(
                 image: ResizeImage.resizeIfNeeded(
                   _isThumbnail ? (size! * MediaQuery.devicePixelRatioOf(context)).ceil() : null,
                   null, CoverImage(image),
                 ),
                 fit: BoxFit.cover,
-                errorBuilder: (_, _, _) => placeholder,
-                // 列表滚动时避免图片淡入造成闪烁。
+                // 列表缩略图已按 1:1 物理像素解码，用 low 过滤省去 GPU mipmap 生成开销。
+                filterQuality: _isThumbnail ? FilterQuality.low : FilterQuality.medium,
+                gaplessPlayback: true,
+                excludeFromSemantics: _isThumbnail,
+                errorBuilder: (context, _, _) => _placeholder(context),
+                // 列表滚动时避免图片淡入造成闪烁，且命中内存缓存时不额外构造占位组件树。
                 frameBuilder: (context, child, frame, synchronous) =>
-                    frame == null && !synchronous ? placeholder : child,
+                    frame == null && !synchronous ? _placeholder(context) : child,
               ),
       ),
     );

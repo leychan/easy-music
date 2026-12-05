@@ -28,14 +28,15 @@ class SyncedLyrics extends StatefulWidget {
 }
 
 class _SyncedLyricsState extends State<SyncedLyrics>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  // 高刷屏上将逐字进度采样限制在 ~60fps 以内，避免 120Hz 下每 8.3ms 空跑。
+  static const _minTickInterval = Duration(milliseconds: 15);
   final _scroll = ScrollController(keepScrollOffset: false);
   final _viewportKey = GlobalKey();
   final _rowKeys = <int, GlobalKey>{};
   final _position = ValueNotifier(Duration.zero);
-  late final Ticker _ticker = createTicker((_) {
-    _updatePosition(widget.player.position);
-  });
+  late final Ticker _ticker = createTicker(_onTick);
+  Duration? _lastTickElapsed;
   late StreamSubscription<Duration> _positions;
   late StreamSubscription<PlaybackUiState> _playbackStates;
   late int _active;
@@ -44,6 +45,7 @@ class _SyncedLyricsState extends State<SyncedLyrics>
   double _previousScrollPixels = 0;
   double _initialScrollOffset = 0;
   bool _reduceMotion = false;
+  bool _tickerEnabled = true;
 
   CrossAxisAlignment get _alignment => widget.textAlign == TextAlign.start
       ? CrossAxisAlignment.start
@@ -52,6 +54,7 @@ class _SyncedLyricsState extends State<SyncedLyrics>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _resetHighlight();
     _listenToPlayer();
   }
@@ -60,7 +63,19 @@ class _SyncedLyricsState extends State<SyncedLyrics>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _reduceMotion = MediaQuery.disableAnimationsOf(context);
+    _tickerEnabled = TickerMode.valuesOf(context).enabled;
     _updateTicker();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) => _updateTicker();
+
+  void _onTick(Duration elapsed) {
+    if (_lastTickElapsed != null && elapsed - _lastTickElapsed! < _minTickInterval) {
+      return;
+    }
+    _lastTickElapsed = elapsed;
+    _updatePosition(widget.player.position);
   }
 
   @override
@@ -194,22 +209,33 @@ class _SyncedLyricsState extends State<SyncedLyrics>
     return middle - rowCenter;
   }
 
-  // 高亮还在变化时才逐帧绘制。暂停、缓冲或唱完当前句时停止。
+  // 仅在前台可见、未被覆盖且高亮仍在变化时逐帧绘制，切后台/息屏或唱完当前句即停表。
   void _updateTicker() {
     final state = widget.player.playbackState.value;
     final end = _highlightEnd;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    final appActive = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     final shouldTick =
         !_reduceMotion &&
+        _tickerEnabled &&
+        appActive &&
         state.playing &&
         state.processingState == AudioProcessingState.ready &&
         end != null &&
         _position.value < end;
-    if (shouldTick && !_ticker.isActive) _ticker.start();
-    if (!shouldTick && _ticker.isActive) _ticker.stop();
+    if (shouldTick && !_ticker.isActive) {
+      _lastTickElapsed = null;
+      _ticker.start();
+    }
+    if (!shouldTick && _ticker.isActive) {
+      _ticker.stop();
+      _lastTickElapsed = null;
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     unawaited(_positions.cancel());
     unawaited(_playbackStates.cancel());
     _ticker.dispose();
@@ -517,23 +543,79 @@ Duration _highlightDuration(LyricWord word, LyricWord? next) {
   return interval > Duration.zero ? interval : const Duration(milliseconds: 200);
 }
 
-class _KaraokeHighlight extends CustomPainter {
-  _KaraokeHighlight(this.words, this.position, this.text)
-    : super(repaint: position);
+class _KaraokeRepaintNotifier extends ChangeNotifier {
+  void notify() => notifyListeners();
+}
 
+class _KaraokeHighlight extends CustomPainter {
+  factory _KaraokeHighlight(
+    List<LyricWord> words,
+    ValueListenable<Duration> position,
+    TextPainter text,
+  ) {
+    final repaint = _KaraokeRepaintNotifier();
+    return _KaraokeHighlight._(words, position, text, repaint);
+  }
+
+  _KaraokeHighlight._(this.words, this.position, this.text, this._repaint)
+    : super(repaint: _repaint) {
+    position.addListener(_onPositionChanged);
+  }
+
+  static const _minHighlightDeltaPx = 0.5;
   final List<LyricWord> words;
   final ValueListenable<Duration> position;
   final TextPainter text;
+  final _KaraokeRepaintNotifier _repaint;
   double? _layoutWidth;
   late List<({int start, int end, double width, List<TextBox> boxes})> _segments;
   late List<int> _endOrder;
-  final _completed = Path();
+  double _totalSegmentWidth = 0;
+  final _completedRects = <Rect>[];
+  final _paintRects = <Rect>[];
   int _completedCount = 0;
+  double? _lastPaintedWidth;
+  int _lastPaintedTime = 0;
+
+  void _onPositionChanged() {
+    if (_layoutWidth == null) {
+      _repaint.notify();
+      return;
+    }
+    final time = position.value.inMicroseconds;
+    final totalWidth = _highlightedWidthAt(time);
+    final previousWidth = _lastPaintedWidth;
+    // 高亮宽度推进不足 0.5px 时跳过重绘，慢歌长音不再无意义刷帧。
+    final reachedStart = totalWidth == 0 && (previousWidth ?? 0) != 0;
+    final reachedEnd = _totalSegmentWidth > 0 &&
+        totalWidth >= _totalSegmentWidth - 0.01 &&
+        (previousWidth ?? -1) < _totalSegmentWidth - 0.01;
+    if (previousWidth == null ||
+        time < _lastPaintedTime ||
+        reachedStart ||
+        reachedEnd ||
+        (totalWidth - previousWidth).abs() >= _minHighlightDeltaPx) {
+      _repaint.notify();
+    }
+  }
+
+  double _highlightedWidthAt(int time) {
+    var total = 0.0;
+    for (final segment in _segments) {
+      if (time >= segment.end) {
+        total += segment.width;
+      } else if (time > segment.start) {
+        total += segment.width * (time - segment.start) / (segment.end - segment.start);
+      }
+    }
+    return total;
+  }
 
   void _layout(double width) {
     text.layout(minWidth: width, maxWidth: width);
     // 用排版引擎给出的字形位置，保证连续高亮也能跟随自动换行。
     var start = 0;
+    var totalWidth = 0.0;
     _segments = words.indexed.map((entry) {
       final (index, word) = entry;
       final end = start + word.text.length;
@@ -544,13 +626,38 @@ class _KaraokeHighlight extends CustomPainter {
       final from = word.start.inMicroseconds;
       final to = from + _highlightDuration(word, words.elementAtOrNull(index + 1)).inMicroseconds;
       final textWidth = boxes.fold(0.0, (sum, box) => sum + box.right - box.left);
+      totalWidth += textWidth;
       return (start: from, end: to, width: textWidth, boxes: boxes);
     }).toList();
     _endOrder = List.generate(_segments.length, (index) => index)
       ..sort((a, b) => _segments[a].end.compareTo(_segments[b].end));
-    _completed.reset();
+    _totalSegmentWidth = totalWidth;
+    _completedRects.clear();
     _completedCount = 0;
+    _lastPaintedWidth = null;
     _layoutWidth = width;
+  }
+
+  static void _mergeRect(List<Rect> rects, Rect next) {
+    if (next.width <= 0 || next.height <= 0) return;
+    var merged = next;
+    // 把同一行里相邻或相交的字框合并为单个矩形，用轻量 clipRect 替代 Path 裁剪。
+    for (var index = rects.length - 1; index >= 0; index--) {
+      final existing = rects[index];
+      if ((existing.top - merged.top).abs() <= 1.0 &&
+          (existing.bottom - merged.bottom).abs() <= 1.0 &&
+          merged.left <= existing.right + 0.5 &&
+          merged.right >= existing.left - 0.5) {
+        merged = Rect.fromLTRB(
+          math.min(existing.left, merged.left),
+          math.min(existing.top, merged.top),
+          math.max(existing.right, merged.right),
+          math.max(existing.bottom, merged.bottom),
+        );
+        rects.removeAt(index);
+      }
+    }
+    rects.add(merged);
   }
 
   @override
@@ -559,18 +666,20 @@ class _KaraokeHighlight extends CustomPainter {
     final time = position.value.inMicroseconds;
     // 已唱完的字只在跨过结束时间时追加，向后拖动进度时重新计算。
     if (_completedCount > 0 && _segments[_endOrder[_completedCount - 1]].end > time) {
-      _completed.reset();
+      _completedRects.clear();
       _completedCount = 0;
     }
     while (_completedCount < _endOrder.length) {
       final segment = _segments[_endOrder[_completedCount]];
       if (segment.end > time) break;
       for (final box in segment.boxes) {
-        _completed.addRect(box.toRect());
+        _mergeRect(_completedRects, box.toRect());
       }
       _completedCount++;
     }
-    Path? clip;
+    _paintRects
+      ..clear()
+      ..addAll(_completedRects);
     for (final segment in _segments) {
       if (time <= segment.start || time >= segment.end) continue;
       var remaining = segment.width * (time - segment.start) / (segment.end - segment.start);
@@ -580,20 +689,33 @@ class _KaraokeHighlight extends CustomPainter {
         final left = box.direction == TextDirection.rtl
             ? box.right - filled
             : box.left;
-        (clip ??= Path.from(_completed)).addRect(
+        _mergeRect(
+          _paintRects,
           Rect.fromLTRB(left, box.top, left + filled, box.bottom),
         );
         remaining -= filled;
       }
     }
-    canvas.save();
-    canvas.clipPath(clip ?? _completed);
-    text.paint(canvas, Offset.zero);
-    canvas.restore();
+    _lastPaintedWidth = _highlightedWidthAt(time);
+    _lastPaintedTime = time;
+    if (_paintRects.isEmpty) return;
+    for (final rect in _paintRects) {
+      canvas.save();
+      canvas.clipRect(rect);
+      text.paint(canvas, Offset.zero);
+      canvas.restore();
+    }
   }
 
   @override
-  bool shouldRepaint(covariant _KaraokeHighlight oldDelegate) => true;
+  bool shouldRepaint(covariant _KaraokeHighlight oldDelegate) =>
+      oldDelegate.words != words ||
+      oldDelegate.position != position ||
+      oldDelegate.text != text;
 
-  void dispose() => text.dispose();
+  void dispose() {
+    position.removeListener(_onPositionChanged);
+    _repaint.dispose();
+    text.dispose();
+  }
 }

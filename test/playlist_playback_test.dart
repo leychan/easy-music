@@ -371,7 +371,7 @@ void main() {
   testWidgets('播放页的歌名和歌手名均可打开歌手页，播放图标可播放整份列表', (tester) async {
     const photos = ['https://example.org/a.jpg', 'https://example.org/b.jpg'];
     for (final url in photos) {
-      _cacheArtistFrame(url, Future.value(_artistImageInfo(Colors.blue)));
+      await _cacheArtistFrame(url, Future.value(_artistImageInfo(Colors.blue)), cacheWidth: 400);
     }
     tester.view
       ..physicalSize = const Size(400, 840)
@@ -461,9 +461,9 @@ void main() {
     const secondPhoto = 'https://example.org/artist-other-photo.jpg';
     final photos = Completer<List<String>>();
     final photoFrame = Completer<ImageInfo>();
-    _cacheArtistFrame(avatar, Future.value(_artistImageInfo(Colors.blue)));
-    _cacheArtistFrame(firstPhoto, photoFrame.future);
-    _cacheArtistFrame(secondPhoto, Future.value(_artistImageInfo(Colors.green)));
+    await _cacheArtistFrame(avatar, Future.value(_artistImageInfo(Colors.blue)));
+    await _cacheArtistFrame(firstPhoto, photoFrame.future);
+    await _cacheArtistFrame(secondPhoto, Future.value(_artistImageInfo(Colors.green)));
     await _mountArtistPortrait(tester, avatar, photos.future);
 
     expect(_artistImage(avatar), findsNothing);
@@ -493,9 +493,9 @@ void main() {
       const secondPhoto = 'https://example.org/second-photo.jpg';
       final firstFrame = Completer<ImageInfo>();
       final secondFrame = Completer<ImageInfo>();
-      _cacheArtistFrame(avatar, Future.value(_artistImageInfo(Colors.blue)));
-      _cacheArtistFrame(firstPhoto, firstFrame.future);
-      _cacheArtistFrame(secondPhoto, secondFrame.future);
+      await _cacheArtistFrame(avatar, Future.value(_artistImageInfo(Colors.blue)));
+      await _cacheArtistFrame(firstPhoto, firstFrame.future);
+      await _cacheArtistFrame(secondPhoto, secondFrame.future);
       await _mountArtistPortrait(tester, avatar, Future.value([firstPhoto, secondPhoto]));
 
       firstFrame.completeError(StateError('首张大图下载失败'));
@@ -516,7 +516,7 @@ void main() {
 
   testWidgets('接口没有返回歌手大图时显示头像', (tester) async {
     const avatar = 'https://example.org/avatar-without-photos.jpg';
-    _cacheArtistFrame(avatar, Future.value(_artistImageInfo(Colors.blue)));
+    await _cacheArtistFrame(avatar, Future.value(_artistImageInfo(Colors.blue)));
     await _mountArtistPortrait(tester, avatar, Future.value(const []));
     expect(_artistImage(avatar), findsOneWidget);
   });
@@ -1331,6 +1331,37 @@ void main() {
     expect(find.byType(CircularProgressIndicator), findsNothing);
     expect(buttonBounds(), bufferingBounds);
   });
+
+  testWidgets('P1-3: 歌手页写真轮播在切后台时暂停 5 秒自动翻页，回到前台恢复', (tester) async {
+    const first = 'https://example.org/artist-carousel-1.jpg';
+    const second = 'https://example.org/artist-carousel-2.jpg';
+    await _cacheArtistFrame(first, Future.value(_artistImageInfo(const Color(0xFF335577))));
+    await _cacheArtistFrame(second, Future.value(_artistImageInfo(const Color(0xFF775533))));
+    addTearDown(() => tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed));
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _mountArtistPortrait(tester, first, Future.value([first, second]));
+    expect(find.byType(PageView), findsOneWidget);
+    final pageView = tester.widget<PageView>(find.byType(PageView));
+    final initialPage = pageView.controller!.page!.round();
+
+    // 切后台后经过 6 秒不应翻页。
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 6));
+    expect(pageView.controller!.page!.round(), initialPage);
+
+    // 回到前台后恢复 5 秒自动翻页。
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(pageView.controller!.page!.round(), isNot(initialPage));
+  });
 }
 
 Future<void> _mountArtistPortrait(WidgetTester tester, String avatar, Future<List<String>> photos) async {
@@ -1351,15 +1382,23 @@ Future<void> _mountArtistPortrait(WidgetTester tester, String avatar, Future<Lis
   await tester.pumpAndSettle();
 }
 
-Finder _artistImage(String url) => find.byWidgetPredicate(
-  (widget) => widget is Image && widget.image == NetworkImage(url),
-);
+Finder _artistImage(String url) => find.byWidgetPredicate((widget) {
+  if (widget is! Image) return false;
+  final provider = widget.image;
+  final source = provider is ResizeImage ? provider.imageProvider : provider;
+  return source == NetworkImage(url);
+});
 
-void _cacheArtistFrame(String url, Future<ImageInfo> frame) {
+Future<void> _cacheArtistFrame(
+  String url,
+  Future<ImageInfo> frame, {
+  int cacheWidth = 1440,
+}) async {
   final cache = PaintingBinding.instance.imageCache;
-  final provider = NetworkImage(url);
-  cache.putIfAbsent(provider, () => OneFrameImageStreamCompleter(frame));
-  addTearDown(() => cache.evict(provider));
+  final key = await ResizeImage.resizeIfNeeded(cacheWidth, null, NetworkImage(url))
+      .obtainKey(ImageConfiguration.empty);
+  cache.putIfAbsent(key, () => OneFrameImageStreamCompleter(frame));
+  addTearDown(() => cache.evict(key));
 }
 
 ImageInfo _artistImageInfo(Color color) {
