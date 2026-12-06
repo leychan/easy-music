@@ -25,11 +25,20 @@ class MainActivity : AudioServiceActivity() {
     private var microphonePermissionResult: MethodChannel.Result? = null
     private var pendingUpdateInstall: Pair<File, MethodChannel.Result>? = null
     private var stemPlugin: StemPlugin? = null
+    private var nfcPlugin: NfcPlugin? = null
+
+    private fun resolveNfcPlugin(): NfcPlugin? =
+        nfcPlugin ?: (flutterEngine?.plugins?.get(NfcPlugin::class.java) as? NfcPlugin)?.also {
+            nfcPlugin = it
+        }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         stemPlugin = (flutterEngine.plugins.get(StemPlugin::class.java) as? StemPlugin)
             ?: StemPlugin().also { flutterEngine.plugins.add(it) }
+        nfcPlugin = (flutterEngine.plugins.get(NfcPlugin::class.java) as? NfcPlugin)
+            ?: NfcPlugin().also { flutterEngine.plugins.add(it) }
+        nfcPlugin?.attachActivity(this)
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "dev.easymusic.easy_music/external"
@@ -92,6 +101,31 @@ class MainActivity : AudioServiceActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         preferHighRefreshRate()
+        // 冷启动时提取 NFC / VIEW Intent 中的歌曲 URI 并暂存，供 Flutter 初始化完成后拉取；
+        // savedInstanceState != null 表示系统重建页面，不再重放旧启动 Intent。
+        resolveNfcPlugin()?.apply {
+            attachActivity(this@MainActivity)
+            if (savedInstanceState == null) {
+                handleIncomingIntent(intent)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // 热启动收到新贴纸或深链时立刻分发给 Flutter。
+        resolveNfcPlugin()?.handleIncomingIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resolveNfcPlugin()?.onActivityResumed(this)
+    }
+
+    override fun onPause() {
+        resolveNfcPlugin()?.onActivityPaused(this)
+        super.onPause()
     }
 
     override fun onPostResume() {
@@ -249,6 +283,7 @@ class MainActivity : AudioServiceActivity() {
     }
 
     override fun onDestroy() {
+        resolveNfcPlugin()?.detachActivity(this)
         notificationPermissionResult?.success(false)
         notificationPermissionResult = null
         microphonePermissionResult?.success(false)

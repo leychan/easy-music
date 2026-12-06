@@ -318,10 +318,10 @@ Future<T?> showDiffuseMenuSheet<T>({
   useSafeArea: useSafeArea,
   isScrollControlled: isScrollControlled,
   backgroundColor: Colors.transparent,
-  shape: const RoundedRectangleBorder(
-    borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-  ),
-  clipBehavior: Clip.antiAlias,
+  elevation: 0,
+  // 去掉整张 BottomSheet 的 Clip.antiAlias 裁切层，改为只裁切底层静态 AppBackground，
+  // 让内部 48px 拖拽条下方的高频滚动列表使用零开销硬件矩形裁切（Clip.hardEdge）。
+  clipBehavior: Clip.none,
   // 将拖拽条画在同一块背景上，保留底部面板原有的下滑关闭和返回行为。
   showDragHandle: false,
   builder: (context) {
@@ -332,6 +332,7 @@ Future<T?> showDiffuseMenuSheet<T>({
         theme.bottomSheetTheme.dragHandleColor ??
         theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.4);
     return AppBackground(
+      borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
       child: Material(
         type: MaterialType.transparency,
         child: Column(

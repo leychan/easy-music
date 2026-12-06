@@ -5,6 +5,8 @@ import '../account/kugou/kugou_auth.dart';
 import '../music/catalog.dart';
 import '../music/music_library.dart';
 import '../music/song.dart';
+import '../nfc/nfc_ui.dart';
+import '../nfc/nfc_uri.dart';
 import '../player/playback.dart';
 import 'app_dialog.dart';
 import 'catalog_pages.dart';
@@ -114,6 +116,51 @@ class _PersonalMusicPageState extends State<PersonalMusicPage> {
     Song song => song.id,
     _ => null,
   };
+
+  Widget? _itemTrailing(BuildContext context, Object item) {
+    final canDelete = item is CloudTrack && item.fileId != null;
+    final payload = switch (item) {
+      CloudTrack track => NfcSongPayload.fromCloudTrack(track),
+      Song song => NfcSongPayload.fromSong(song),
+      _ => null,
+    };
+    if (!widget.player.nfc.isPlatformSupported || payload == null) {
+      return canDelete
+          ? IconButton(
+              tooltip: '移除云盘文件',
+              icon: const Icon(Icons.delete_outline_rounded),
+              onPressed: () => _remove(item),
+            )
+          : null;
+    }
+    return ValueListenableBuilder<bool>(
+      valueListenable: widget.player.nfc.enabled,
+      builder: (context, nfcEnabled, _) {
+        if (!nfcEnabled && !canDelete) return const SizedBox.shrink();
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (nfcEnabled)
+              IconButton(
+                tooltip: '写入 NFC 贴纸',
+                icon: const Icon(Icons.nfc_rounded),
+                onPressed: () => showNfcWriteDialog(
+                  context,
+                  nfc: widget.player.nfc,
+                  payload: payload,
+                ),
+              ),
+            if (canDelete)
+              IconButton(
+                tooltip: '移除云盘文件',
+                icon: const Icon(Icons.delete_outline_rounded),
+                onPressed: () => _remove(item),
+              ),
+          ],
+        );
+      },
+    );
+  }
 
   Future<void> _upload() async {
     if (_uploading) return;
@@ -252,13 +299,7 @@ class _PersonalMusicPageState extends State<PersonalMusicPage> {
                         onPause: playback.playing && trackId == playback.trackId
                             ? () => runPlayerAction(context, () => widget.player.pauseTrack(trackId))
                             : null,
-                        trailing: item is CloudTrack && item.fileId != null
-                            ? IconButton(
-                                tooltip: '移除云盘文件',
-                                icon: const Icon(Icons.delete_outline_rounded),
-                                onPressed: () => _remove(item),
-                              )
-                            : null,
+                        trailing: _itemTrailing(context, item),
                         onLongPress: item is Song
                             ? () => openCatalogHit(
                                 context,

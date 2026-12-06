@@ -123,8 +123,10 @@ class _CoverDiskCache {
   static const _maxImageBytes = 2 * 1024 * 1024;
   static const _maxDiskBytes = 64 * 1024 * 1024;
   static const _trimAfterBytes = 8 * 1024 * 1024;
+  static const _hashCacheLimit = 512;
   final _writes = Lock();
   final _pendingPaths = <String>{};
+  final _fileNames = <String, String>{};
   late final Future<Directory?> _directory = _open();
   // 冷启动不卡在首张封面写盘时全目录扫盘，累积写入满阈值后再后台清理。
   int _bytesSinceTrim = 0;
@@ -141,8 +143,14 @@ class _CoverDiskCache {
 
   Future<File?> fileFor(String url) async {
     final directory = await _directory;
-    return directory == null ? null
-        : File(p.join(directory.path, '${sha256.convert(utf8.encode(url))}.cover'));
+    if (directory == null) return null;
+    final name = _fileNames[url] ?? _rememberFileName(url);
+    return File(p.join(directory.path, name));
+  }
+
+  String _rememberFileName(String url) {
+    if (_fileNames.length >= _hashCacheLimit) _fileNames.clear();
+    return _fileNames[url] = '${sha256.convert(utf8.encode(url))}.cover';
   }
 
   Future<({Uint8List bytes, bool fresh})?> read(File? file) async {

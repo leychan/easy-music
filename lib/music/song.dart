@@ -18,22 +18,50 @@ String resolveCoverUrl(String input, [int size = 240]) {
   return uri.toString();
 }
 
+final _thumbnailCoverUrlCache = <(String, int), String>{};
+const _thumbnailCoverUrlCacheLimit = 512;
+
 /// 列表小图封面地址：将酷狗 480/240 尺寸封面降为 150 缩略图，复用发现/搜索页缓存并降低解码开销。
+///
+/// 高频滚动（如 200+ 首歌播放队列）会反复查询同一批封面地址，此处做单次解析与有界缓存，
+/// 避免每行构建时重复 `Uri.tryParse` 与字符串分配。
 String resolveThumbnailCoverUrl(String input, [int size = 150]) {
-  final url = resolveCoverUrl(input, size);
-  if (url.isEmpty) return '';
-  final uri = Uri.tryParse(url);
-  if (uri == null) return url;
-  final isKugouHost = uri.host.endsWith('.kugou.com') || uri.host.endsWith('.kgimg.com');
-  if (!isKugouHost) return url;
-  final path = uri.path;
-  if (path.contains('/stdmusic/480/')) {
-    return uri.replace(path: path.replaceFirst('/stdmusic/480/', '/stdmusic/$size/')).toString();
+  if (input.isEmpty) return '';
+  final cacheKey = (input, size);
+  final cached = _thumbnailCoverUrlCache[cacheKey];
+  if (cached != null) return cached;
+
+  final resolved = _computeThumbnailCoverUrl(input, size);
+  if (_thumbnailCoverUrlCache.length >= _thumbnailCoverUrlCacheLimit) {
+    _thumbnailCoverUrlCache.clear();
   }
-  if (path.contains('/stdmusic/240/')) {
-    return uri.replace(path: path.replaceFirst('/stdmusic/240/', '/stdmusic/$size/')).toString();
+  _thumbnailCoverUrlCache[cacheKey] = resolved;
+  return resolved;
+}
+
+String _computeThumbnailCoverUrl(String input, int size) {
+  final raw = input.trim().replaceAll('{size}', '$size');
+  final uri = Uri.tryParse(raw.startsWith('//') ? 'https:$raw' : raw);
+  if (uri == null || uri.host.isEmpty || uri.userInfo.isNotEmpty ||
+      (uri.scheme != 'http' && uri.scheme != 'https')) {
+    return '';
   }
-  return url;
+  final isC1 = uri.host == 'c1.kgimg.com';
+  final isKugouHost = isC1 || uri.host.endsWith('.kugou.com') || uri.host.endsWith('.kgimg.com');
+  if (!isKugouHost) return uri.toString();
+
+  final targetScheme = uri.scheme == 'http' ? 'https' : uri.scheme;
+  final targetHost = isC1 ? 'imge.kugou.com' : uri.host;
+  var targetPath = uri.path;
+  if (targetPath.contains('/stdmusic/480/')) {
+    targetPath = targetPath.replaceFirst('/stdmusic/480/', '/stdmusic/$size/');
+  } else if (targetPath.contains('/stdmusic/240/')) {
+    targetPath = targetPath.replaceFirst('/stdmusic/240/', '/stdmusic/$size/');
+  }
+  if (targetScheme == uri.scheme && targetHost == uri.host && targetPath == uri.path) {
+    return uri.toString();
+  }
+  return uri.replace(scheme: targetScheme, host: targetHost, path: targetPath).toString();
 }
 
 /// 一首酷狗歌曲。

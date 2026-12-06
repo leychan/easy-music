@@ -34,6 +34,7 @@ import 'package:easy_music/ui/now_playing.dart';
 import 'package:easy_music/ui/playlist_list_tile.dart';
 import 'package:easy_music/ui/player_controls.dart';
 import 'package:easy_music/ui/player_page.dart';
+import 'package:easy_music/ui/queue_panel.dart';
 import 'package:easy_music/ui/search_page.dart';
 import 'package:easy_music/ui/song_tile.dart';
 import 'package:easy_music/ui/workspace_page.dart';
@@ -351,7 +352,7 @@ void main() {
         ),
     ];
     final tab = find.widgetWithText(NavigationDestination, '队列');
-    final list = find.byType(ReorderableListView);
+    final list = find.byType(QueueReorderableList);
     Finder queueTile(int index) => find.descendant(
       of: list, matching: find.byKey(ValueKey('queue-$index')),
     );
@@ -415,7 +416,7 @@ void main() {
     await tester.tap(find.widgetWithText(NavigationDestination, '队列'));
     await tester.pumpAndSettle();
 
-    final list = find.byType(ReorderableListView);
+    final list = find.byType(QueueReorderableList);
     final bounds = tester.getRect(list);
     Future<List<Color>?> sampleColors() => tester.runAsync(() async {
       final layer = tester.binding.renderViews.single.debugLayer! as OffsetLayer;
@@ -593,11 +594,11 @@ void main() {
     final page = find.byType(NowPlayingPage);
     final artwork = find.byKey(const ValueKey('now-playing-artwork'));
     expect(tester.getSize(artwork).aspectRatio, 1);
-    final masks = find.descendant(of: artwork, matching: find.byType(ShaderMask));
-    expect(masks, findsOneWidget);
-    expect(tester.widgetList<ShaderMask>(masks).map((mask) => mask.blendMode),
-      everyElement(BlendMode.dstIn),
-    );
+    // 预烘焙边缘渐隐图就绪后不再在每帧挂载 ShaderMask / 离屏 saveLayer。
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pump();
+    expect(find.descendant(of: artwork, matching: find.byType(RawImage)), findsOneWidget);
+    expect(find.descendant(of: artwork, matching: find.byType(ShaderMask)), findsNothing);
     final boundary = tester.renderObject<RenderRepaintBoundary>(
       find.descendant(of: artwork, matching: find.byType(RepaintBoundary)).first,
     );
@@ -663,20 +664,22 @@ void main() {
     expect(find.text('自动加载的歌词'), findsOneWidget);
     final url = cover.replaceAll('{size}', '480');
     final artwork = find.byKey(const ValueKey('now-playing-artwork'));
-    final foreground = find.descendant(
-      of: artwork,
-      matching: find.byWidgetPredicate((widget) => widget is Image && networkImageUrl(widget) == url),
-    );
+    final artworkState = tester.state<NowPlayingArtworkState>(find.byType(NowPlayingArtwork));
     final artworkPixels = (tester.getSize(artwork).width * tester.view.devicePixelRatio).ceil();
-    expect(tester.widget<Image>(foreground).image,
-      isA<ResizeImage>().having((image) => image.width, 'width', artworkPixels),
+    expect(
+      artworkState.resolvedProvider,
+      isA<ResizeImage>()
+          .having((image) => image.width, 'width', artworkPixels)
+          .having((image) => image.imageProvider, 'provider', CoverImage(url)),
     );
-    final background = find.descendant(
-      of: find.byType(ImageFiltered),
-      matching: find.byWidgetPredicate((widget) => widget is Image && networkImageUrl(widget) == url),
-    );
-    expect(tester.widget<Image>(background).image,
-      isA<ResizeImage>().having((image) => image.width, 'width', 80),
+    // 播放页背景改为小图离线预烘焙模糊，不再挂载每帧全屏 ImageFiltered。
+    expect(find.byType(ImageFiltered), findsNothing);
+    final backdropState = tester.state<StageBackdropState>(find.byType(StageBackdrop));
+    expect(
+      backdropState.resolvedProvider,
+      isA<ResizeImage>()
+          .having((image) => image.width, 'width', 80)
+          .having((image) => image.imageProvider, 'provider', CoverImage(url)),
     );
     expect(calls.where((uri) => uri.host == 'krcs.kugou.com'), hasLength(1));
     expect(calls.where((uri) => uri.path == '/kmr/v2/albums'), hasLength(1));
@@ -1471,7 +1474,7 @@ void main() {
       ));
       await tester.pump();
       await tester.tap(find.descendant(
-        of: find.byType(ReorderableListView), matching: find.text('队列测试歌曲'),
+        of: find.byType(QueueReorderableList), matching: find.text('队列测试歌曲'),
       ));
       await tester.pumpAndSettle();
       final page = find.byType(NowPlayingPage);

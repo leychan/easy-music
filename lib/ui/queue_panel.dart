@@ -1,6 +1,7 @@
+import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' show lerpDouble;
 
+import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../music/song.dart' show resolveThumbnailCoverUrl;
@@ -115,6 +116,7 @@ class PlaybackQueuePanel extends StatefulWidget {
 class _PlaybackQueuePanelState extends State<PlaybackQueuePanel> {
   static const _radius = BorderRadius.all(Radius.circular(12));
   static const _tilePadding = EdgeInsets.symmetric(horizontal: 8, vertical: 4);
+  static const _coverSize = 44.0;
   ScrollController? _scroll;
   double _rowExtent = 64;
   EdgeInsets _listPadding = EdgeInsets.zero;
@@ -186,23 +188,6 @@ class _PlaybackQueuePanelState extends State<PlaybackQueuePanel> {
       if (offset != position.pixels) scroll.jumpTo(offset);
     });
   }
-
-  Widget _proxyDecorator(Widget child, int index, Animation<double> animation) =>
-      AnimatedBuilder(
-        animation: animation,
-        builder: (context, child) {
-          final t = Curves.easeInOut.transform(animation.value);
-          final elevation = lerpDouble(0, 6, t)!;
-          return Material(
-            elevation: elevation,
-            color: Theme.of(context).colorScheme.surfaceContainerHigh,
-            borderRadius: _radius,
-            clipBehavior: Clip.antiAlias,
-            child: child,
-          );
-        },
-        child: child,
-      );
 
   @override
   void dispose() {
@@ -279,7 +264,7 @@ class _PlaybackQueuePanelState extends State<PlaybackQueuePanel> {
               ),
               Expanded(
                 // 不在高频滚动列表外层套 RepaintBoundary，避免每帧整屏离屏重绘和合成拖慢 120fps；
-                // 静态底图已由 AppBackground 独立缓存，单行隔离交给列表项自身的 RepaintBoundary。
+                // 静态底图已由 AppBackground 独立缓存，单行隔离交给 ListView 项自身的 RepaintBoundary。
                 child: LayoutBuilder(
                   builder: (context, constraints) {
                     final scroll = _ensureScrollController(
@@ -291,32 +276,19 @@ class _PlaybackQueuePanelState extends State<PlaybackQueuePanel> {
                     );
                     return Scrollbar(
                       controller: scroll,
-                      child: ReorderableListView.builder(
+                      child: QueueReorderableList(
                         scrollController: scroll,
-                        buildDefaultDragHandles: false,
                         padding: listPadding,
                         itemExtent: rowExtent,
-                        // ReorderableListView 每项自带重型包装与 InheritedTheme 捕获，
-                        // 保持 250px 适中预热窗口，避免同时挂载过多离屏项和集中解码封面。
                         scrollCacheExtent: const ScrollCacheExtent.pixels(250),
-                        proxyDecorator: _proxyDecorator,
-                        itemCount: tracks.length,
+                        tracks: tracks,
+                        currentIndex: current,
+                        onSelect: (track) => widget.onSelect(context, track),
+                        onRemove: widget.onRemove,
                         onReorderItem: (from, to) => runPlayerAction(
                           context,
                           () => player.moveTrack(tracks[from].id, tracks[to].id),
                         ),
-                        itemBuilder: (_, index) {
-                          final track = tracks[index];
-                          return _QueueTrackTile(
-                            key: ValueKey(track.id),
-                            track: track,
-                            index: index,
-                            selected: index == current,
-                            canReorder: tracks.length > 1,
-                            onTap: () => widget.onSelect(context, track),
-                            onRemove: () => widget.onRemove(track),
-                          );
-                        },
                       ),
                     );
                   },
@@ -330,112 +302,525 @@ class _PlaybackQueuePanelState extends State<PlaybackQueuePanel> {
   }
 }
 
-/// 轻量队列行：复用 SongTile 的低开销结构，避开 ListTile/IconButton/每行 Material 开销。
+/// 列表行共享样式快照，在面板层按当前主题计算一次，供所有可见行零查询复用。
+class _QueueTileStyle {
+  const _QueueTileStyle({
+    required this.desktop,
+    required this.titleStyle,
+    required this.selectedTitleStyle,
+    required this.subtitleStyle,
+    required this.selectedSubtitleStyle,
+    required this.actionColor,
+    required this.selectedActionColor,
+    required this.placeholderColor,
+    required this.placeholderIconColor,
+    required this.proxySurfaceColor,
+    required this.coverCacheWidth,
+  });
+
+  factory _QueueTileStyle.fromContext(
+    BuildContext context, {
+    required double coverSize,
+  }) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    return _QueueTileStyle(
+      desktop: theme.platform == TargetPlatform.linux,
+      titleStyle: theme.textTheme.bodyLarge,
+      selectedTitleStyle: theme.textTheme.bodyLarge?.copyWith(
+        color: colors.onPrimaryContainer,
+      ),
+      subtitleStyle: theme.textTheme.bodyMedium?.copyWith(
+        color: colors.onSurfaceVariant,
+      ),
+      selectedSubtitleStyle: theme.textTheme.bodyMedium?.copyWith(
+        color: colors.onPrimaryContainer.withValues(alpha: 0.82),
+      ),
+      actionColor: colors.onSurfaceVariant,
+      selectedActionColor: colors.onPrimaryContainer,
+      placeholderColor: colors.surfaceContainerHighest,
+      placeholderIconColor: colors.onSurfaceVariant,
+      proxySurfaceColor: colors.surfaceContainerHigh,
+      coverCacheWidth: (coverSize * dpr).ceil(),
+    );
+  }
+
+  final bool desktop;
+  final TextStyle? titleStyle;
+  final TextStyle? selectedTitleStyle;
+  final TextStyle? subtitleStyle;
+  final TextStyle? selectedSubtitleStyle;
+  final Color actionColor;
+  final Color selectedActionColor;
+  final Color placeholderColor;
+  final Color placeholderIconColor;
+  final Color proxySurfaceColor;
+  final int coverCacheWidth;
+}
+
+/// 零常驻重型包装的轻量可排序队列列表。
+///
+/// 标准 `ReorderableListView` 在普通滚动阶段会对每行执行 `InheritedTheme.capture`、
+/// `GlobalObjectKey` 注册、`_ReorderableItem` 状态创建、`AutomaticKeepAlive` 包装与
+/// `CustomSemanticsAction` 映射分配，在 200+ 首队列 120Hz 高速甩屏时极易击穿 8.33ms 预算。
+/// 本组件常态下直接由极简 `ListView.builder` 驱动（`addAutomaticKeepAlives: false`），
+/// 仅在手指按住 40×40 拖拽手柄时按需启动单次 Overlay 拖拽会话。
+class QueueReorderableList extends StatefulWidget {
+  const QueueReorderableList({
+    super.key,
+    required this.scrollController,
+    required this.padding,
+    required this.itemExtent,
+    required this.scrollCacheExtent,
+    required this.tracks,
+    required this.currentIndex,
+    required this.onSelect,
+    required this.onRemove,
+    required this.onReorderItem,
+  });
+
+  final ScrollController scrollController;
+  final EdgeInsets padding;
+  final double itemExtent;
+  final ScrollCacheExtent scrollCacheExtent;
+  final List<Track> tracks;
+  final int? currentIndex;
+  final ValueChanged<Track> onSelect;
+  final ValueChanged<Track> onRemove;
+  final void Function(int from, int to) onReorderItem;
+
+  @override
+  State<QueueReorderableList> createState() => _QueueReorderableListState();
+}
+
+class _QueueReorderableListState extends State<QueueReorderableList> {
+  static const _autoScrollEdge = 56.0;
+  static const _autoScrollMaxStep = 14.0;
+
+  final _listKey = GlobalKey();
+  final _dragOverlayTop = ValueNotifier<double>(0);
+  ImmediateMultiDragGestureRecognizer? _recognizer;
+  OverlayEntry? _dragOverlay;
+  Timer? _autoScrollTimer;
+  int? _draggingIndex;
+  int? _targetIndex;
+  double _listGlobalTop = 0;
+  double _listHeight = 0;
+  double _unclampedDragTop = 0;
+  late _QueueTileStyle _tileStyle;
+
+  @override
+  void didUpdateWidget(covariant QueueReorderableList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 拖拽期间若外部增删了队列曲目，立刻安全取消当前拖拽避免索引越界。
+    if (_draggingIndex != null && widget.tracks.length != oldWidget.tracks.length) {
+      _cancelDrag(notifyState: false);
+      _draggingIndex = null;
+      _targetIndex = null;
+    }
+  }
+
+  void _handleDragPointerDown(int index, PointerDownEvent event) {
+    if (_draggingIndex != null || widget.tracks.length <= 1) return;
+    if (event.kind == PointerDeviceKind.mouse && event.buttons != kPrimaryButton) {
+      return;
+    }
+    _disposeRecognizer();
+    final recognizer = ImmediateMultiDragGestureRecognizer(debugOwner: this)
+      ..onStart = (Offset position) => _startDrag(index, position);
+    _recognizer = recognizer;
+    recognizer.addPointer(event);
+  }
+
+  Drag? _startDrag(int index, Offset globalPosition) {
+    if (!mounted ||
+        index < 0 ||
+        index >= widget.tracks.length ||
+        !widget.scrollController.hasClients) {
+      return null;
+    }
+    final listObject = _listKey.currentContext?.findRenderObject();
+    if (listObject is! RenderBox || !listObject.attached || !listObject.hasSize) {
+      return null;
+    }
+    final overlay = Overlay.maybeOf(context);
+    if (overlay == null) return null;
+
+    final listOrigin = listObject.localToGlobal(Offset.zero);
+    _listGlobalTop = listOrigin.dy;
+    _listHeight = listObject.size.height;
+    final scrollOffset = widget.scrollController.offset;
+    final initialTop =
+        _listGlobalTop + widget.padding.top + index * widget.itemExtent - scrollOffset;
+    _unclampedDragTop = initialTop;
+    _dragOverlayTop.value = initialTop;
+
+    // 整次拖拽仅在启动时捕获一次 InheritedTheme，彻底避免普通滚动期间逐行遍历祖先树。
+    final capturedThemes = InheritedTheme.capture(
+      from: context,
+      to: overlay.context,
+    );
+    final track = widget.tracks[index];
+    final selected = index == widget.currentIndex;
+    final itemLeft = listOrigin.dx + widget.padding.left;
+    final itemWidth = math.max(0.0, listObject.size.width - widget.padding.horizontal);
+    final proxyChild = _QueueTrackTile(
+      track: track,
+      style: _tileStyle,
+      selected: selected,
+      canReorder: true,
+      onTap: null,
+      onRemove: null,
+      onDragPointerDown: null,
+    );
+
+    final entry = OverlayEntry(
+      builder: (_) => ValueListenableBuilder<double>(
+        valueListenable: _dragOverlayTop,
+        builder: (context, top, child) => Positioned(
+          left: itemLeft,
+          top: top,
+          width: itemWidth,
+          height: widget.itemExtent,
+          child: child!,
+        ),
+        child: capturedThemes.wrap(
+          IgnorePointer(
+            child: Material(
+              elevation: 6,
+              color: _tileStyle.proxySurfaceColor,
+              borderRadius: _PlaybackQueuePanelState._radius,
+              clipBehavior: Clip.antiAlias,
+              child: proxyChild,
+            ),
+          ),
+        ),
+      ),
+    );
+    overlay.insert(entry);
+    _dragOverlay = entry;
+
+    setState(() {
+      _draggingIndex = index;
+      _targetIndex = index;
+    });
+
+    return _QueueDragHandle(
+      onUpdate: _updateDrag,
+      onEnd: _finishDrag,
+      onCancel: () => _cancelDrag(notifyState: true),
+    );
+  }
+
+  void _updateDrag(DragUpdateDetails details) {
+    if (!mounted || _draggingIndex == null) return;
+    // MultiDrag 首次回调的 globalPosition 仍是 initialPosition，必须累加 delta.dy 才准确跟随手指。
+    _unclampedDragTop += details.delta.dy;
+    final minTop = _listGlobalTop - widget.itemExtent * 0.25;
+    final maxTop = _listGlobalTop + _listHeight - widget.itemExtent * 0.75;
+    final nextTop = _unclampedDragTop
+        .clamp(minTop, math.max(minTop, maxTop))
+        .toDouble();
+    _dragOverlayTop.value = nextTop;
+    _syncTargetIndex();
+    _syncAutoScroll();
+  }
+
+  void _syncTargetIndex() {
+    if (_draggingIndex == null || !widget.scrollController.hasClients) return;
+    final centerInList = (_dragOverlayTop.value + widget.itemExtent / 2) - _listGlobalTop;
+    final contentY = centerInList + widget.scrollController.offset - widget.padding.top;
+    final nextTarget = (contentY / widget.itemExtent).floor().clamp(
+      0,
+      widget.tracks.length - 1,
+    );
+    if (nextTarget != _targetIndex && mounted) {
+      setState(() => _targetIndex = nextTarget);
+    }
+  }
+
+  void _syncAutoScroll() {
+    final delta = _autoScrollStep();
+    if (delta == 0) {
+      _autoScrollTimer?.cancel();
+      _autoScrollTimer = null;
+      return;
+    }
+    _autoScrollTimer ??= Timer.periodic(const Duration(milliseconds: 16), (_) {
+      if (!mounted || _draggingIndex == null || !widget.scrollController.hasClients) {
+        _autoScrollTimer?.cancel();
+        _autoScrollTimer = null;
+        return;
+      }
+      final step = _autoScrollStep();
+      if (step == 0) {
+        _autoScrollTimer?.cancel();
+        _autoScrollTimer = null;
+        return;
+      }
+      final position = widget.scrollController.position;
+      final targetOffset = (position.pixels + step).clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      if (targetOffset == position.pixels) {
+        _autoScrollTimer?.cancel();
+        _autoScrollTimer = null;
+        return;
+      }
+      widget.scrollController.jumpTo(targetOffset);
+      _syncTargetIndex();
+    });
+  }
+
+  double _autoScrollStep() {
+    if (_listHeight <= 0 || !widget.scrollController.hasClients) return 0;
+    final position = widget.scrollController.position;
+    final centerY = _dragOverlayTop.value + widget.itemExtent / 2;
+    final distTop = centerY - _listGlobalTop;
+    final distBottom = (_listGlobalTop + _listHeight) - centerY;
+    if (distTop < _autoScrollEdge && position.pixels > position.minScrollExtent) {
+      final factor = ((_autoScrollEdge - distTop) / _autoScrollEdge).clamp(0.15, 1.0);
+      return -_autoScrollMaxStep * factor;
+    }
+    if (distBottom < _autoScrollEdge && position.pixels < position.maxScrollExtent) {
+      final factor = ((_autoScrollEdge - distBottom) / _autoScrollEdge).clamp(0.15, 1.0);
+      return _autoScrollMaxStep * factor;
+    }
+    return 0;
+  }
+
+  void _finishDrag() {
+    final from = _draggingIndex;
+    final to = _targetIndex;
+    _cancelDrag(notifyState: true);
+    if (from != null && to != null && from != to) {
+      widget.onReorderItem(from, to);
+    }
+  }
+
+  void _cancelDrag({required bool notifyState}) {
+    _autoScrollTimer?.cancel();
+    _autoScrollTimer = null;
+    _dragOverlay?.remove();
+    _dragOverlay = null;
+    _disposeRecognizer();
+    if (_draggingIndex == null && _targetIndex == null) return;
+    if (notifyState && mounted) {
+      setState(() {
+        _draggingIndex = null;
+        _targetIndex = null;
+      });
+    } else {
+      _draggingIndex = null;
+      _targetIndex = null;
+    }
+  }
+
+  void _disposeRecognizer() {
+    _recognizer?.dispose();
+    _recognizer = null;
+  }
+
+  @override
+  void dispose() {
+    _cancelDrag(notifyState: false);
+    _dragOverlayTop.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // 在列表层一次性计算行样式、配色与封面解码宽，避免 200+ 行滑动时每行重复查询 Theme/MediaQuery。
+    final tileStyle = _QueueTileStyle.fromContext(
+      context,
+      coverSize: _PlaybackQueuePanelState._coverSize,
+    );
+    _tileStyle = tileStyle;
+    final tracks = widget.tracks;
+    final dragging = _draggingIndex;
+    final target = _targetIndex;
+    final canReorder = tracks.length > 1;
+    return ListView.builder(
+      key: _listKey,
+      controller: widget.scrollController,
+      padding: widget.padding,
+      itemExtent: widget.itemExtent,
+      scrollCacheExtent: widget.scrollCacheExtent,
+      addAutomaticKeepAlives: false,
+      addRepaintBoundaries: true,
+      addSemanticIndexes: false,
+      clipBehavior: Clip.hardEdge,
+      itemCount: tracks.length,
+      itemBuilder: (_, index) {
+        final track = tracks[index];
+        if (dragging == index) {
+          // 正在拖拽的源槽位留空，由 Overlay 浮层呈现跟随手指移动的卡片。
+          return SizedBox(key: ValueKey(track.id), height: widget.itemExtent);
+        }
+        final tile = _QueueTrackTile(
+          key: ValueKey(track.id),
+          track: track,
+          style: tileStyle,
+          selected: index == widget.currentIndex,
+          canReorder: canReorder,
+          onTap: () => widget.onSelect(track),
+          onRemove: () => widget.onRemove(track),
+          onDragPointerDown: canReorder
+              ? (event) => _handleDragPointerDown(index, event)
+              : null,
+        );
+        if (dragging == null || target == null) return tile;
+        double shift = 0;
+        if (dragging < target && index > dragging && index <= target) {
+          shift = -widget.itemExtent;
+        } else if (dragging > target && index >= target && index < dragging) {
+          shift = widget.itemExtent;
+        }
+        if (shift == 0) return tile;
+        return Transform.translate(offset: Offset(0, shift), child: tile);
+      },
+    );
+  }
+}
+
+class _QueueDragHandle extends Drag {
+  _QueueDragHandle({
+    required this.onUpdate,
+    required this.onEnd,
+    required this.onCancel,
+  });
+
+  final ValueChanged<DragUpdateDetails> onUpdate;
+  final VoidCallback onEnd;
+  final VoidCallback onCancel;
+
+  @override
+  void update(DragUpdateDetails details) => onUpdate(details);
+
+  @override
+  void end(DragEndDetails details) => onEnd();
+
+  @override
+  void cancel() => onCancel();
+}
+
+/// 轻量队列行：零 per-row Theme/MediaQuery 查询，触摸端零 FocusNode/InkWell/RawTooltip 开销。
 class _QueueTrackTile extends StatelessWidget {
   const _QueueTrackTile({
     super.key,
     required this.track,
-    required this.index,
+    required this.style,
     required this.selected,
     required this.canReorder,
     required this.onTap,
     required this.onRemove,
+    required this.onDragPointerDown,
   });
 
   final Track track;
-  final int index;
+  final _QueueTileStyle style;
   final bool selected;
   final bool canReorder;
-  final VoidCallback onTap;
-  final VoidCallback onRemove;
+  final VoidCallback? onTap;
+  final VoidCallback? onRemove;
+  final ValueChanged<PointerDownEvent>? onDragPointerDown;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final desktop = theme.platform == TargetPlatform.linux;
-    final titleStyle = selected
-        ? theme.textTheme.bodyLarge?.copyWith(color: colors.onPrimaryContainer)
-        : theme.textTheme.bodyLarge;
-    final subtitleStyle = theme.textTheme.bodyMedium?.copyWith(
-      color: selected
-          ? colors.onPrimaryContainer.withValues(alpha: 0.82)
-          : colors.onSurfaceVariant,
-    );
-    final actionColor = selected ? colors.onPrimaryContainer : colors.onSurfaceVariant;
+    final titleStyle = selected ? style.selectedTitleStyle : style.titleStyle;
+    final subtitleStyle =
+        selected ? style.selectedSubtitleStyle : style.subtitleStyle;
+    final actionColor = selected ? style.selectedActionColor : style.actionColor;
     final coverUrl = resolveThumbnailCoverUrl(track.artUri?.toString() ?? '');
     final dragIcon = SizedBox.square(
       dimension: 40,
       child: Icon(Icons.drag_handle_rounded, color: actionColor),
     );
-    final dragHandle = ReorderableDragStartListener(
-      index: index,
+    final dragHandle = Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: onDragPointerDown,
       // 触摸端直接用无状态 Semantics，避开 RawTooltip 的 Stateful/OverlayPortal/TickerProvider 开销。
-      child: desktop
+      child: style.desktop
           ? Tooltip(message: '拖动排序', child: dragIcon)
           : Semantics(label: '拖动排序', child: dragIcon),
     );
+    final content = Padding(
+      padding: _PlaybackQueuePanelState._tilePadding,
+      child: Row(
+        children: [
+          Cover.thumbnail(
+            url: coverUrl,
+            size: _PlaybackQueuePanelState._coverSize,
+            radius: 8,
+            urlResolved: true,
+            cacheWidth: style.coverCacheWidth,
+            placeholderColor: style.placeholderColor,
+            placeholderIconColor: style.placeholderIconColor,
+            icon: track.isLocal
+                ? Icons.music_note_rounded
+                : Icons.link_rounded,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  track.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: titleStyle,
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  track.artist.isEmpty
+                      ? (track.isLocal ? '本地文件' : track.source.host)
+                      : track.artist,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: subtitleStyle,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 4),
+          CompactIconButton(
+            tooltip: '从队列移除',
+            color: actionColor,
+            icon: const Icon(Icons.close_rounded),
+            onPressed: onRemove,
+            omitTouchTooltip: true,
+          ),
+          if (canReorder) dragHandle,
+        ],
+      ),
+    );
+    // 触摸端用轻量 GestureDetector 取代 InkWell，省去每行 FocusNode、MouseRegion、Actions 与水波纹状态。
     final row = Semantics(
       selected: selected,
-      child: InkWell(
-        borderRadius: _PlaybackQueuePanelState._radius,
-        onTap: onTap,
-        child: Padding(
-          padding: _PlaybackQueuePanelState._tilePadding,
-          child: Row(
-            children: [
-              Cover.thumbnail(
-                url: coverUrl,
-                size: 44,
-                radius: 8,
-                urlResolved: true,
-                icon: track.isLocal
-                    ? Icons.music_note_rounded
-                    : Icons.link_rounded,
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      track.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: titleStyle,
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      track.artist.isEmpty
-                          ? (track.isLocal ? '本地文件' : track.source.host)
-                          : track.artist,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: subtitleStyle,
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 4),
-              CompactIconButton(
-                tooltip: '从队列移除',
-                color: actionColor,
-                icon: const Icon(Icons.close_rounded),
-                onPressed: onRemove,
-              ),
-              if (canReorder) dragHandle,
-            ],
-          ),
-        ),
-      ),
+      child: style.desktop
+          ? InkWell(
+              borderRadius: _PlaybackQueuePanelState._radius,
+              onTap: onTap,
+              child: content,
+            )
+          : GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onTap,
+              child: content,
+            ),
     );
     if (!selected) return row;
     return GlassHighlight(
       radius: _PlaybackQueuePanelState._radius,
       enabled: true,
-      child: Material(type: MaterialType.transparency, child: row),
+      child: style.desktop
+          ? Material(type: MaterialType.transparency, child: row)
+          : row,
     );
   }
 }

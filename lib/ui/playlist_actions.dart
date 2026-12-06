@@ -3,6 +3,8 @@ import 'package:material_ui/material_ui.dart';
 import '../account/kugou/kugou_auth.dart';
 import '../music/music_library.dart';
 import '../music/song.dart';
+import '../nfc/nfc_ui.dart';
+import '../nfc/nfc_uri.dart';
 import '../player/playback.dart';
 import 'app_dialog.dart';
 import 'diffuse_menu.dart';
@@ -95,7 +97,7 @@ class _PlaylistEditorState extends State<_PlaylistEditor> {
   );
 }
 
-enum _SongAction { details, queue, favorite, unfavorite, add, remove, share }
+enum _SongAction { details, queue, favorite, unfavorite, add, remove, share, writeNfc }
 
 class SongMenu extends StatelessWidget {
   const SongMenu({
@@ -161,6 +163,13 @@ class SongMenu extends StatelessWidget {
           if (context.mounted) onChanged?.call();
         case _SongAction.share:
           await shareSong(context, song, library);
+        case _SongAction.writeNfc:
+          final payload = NfcSongPayload.fromSong(song);
+          if (payload == null) {
+            notify('这首歌缺少稳定标识，无法写入 NFC 贴纸。');
+            return;
+          }
+          await showNfcWriteDialog(context, nfc: player.nfc, payload: payload);
       }
     } on KugouFailure catch (error) {
       notify(error.message);
@@ -187,6 +196,8 @@ class SongMenu extends StatelessWidget {
           when library.canEditPlaylist(list) && song.fileId > 0)
         const DiffuseMenuItem(value: _SongAction.remove, child: Text('从当前歌单移除')),
       const DiffuseMenuItem(value: _SongAction.share, child: Text('分享歌曲')),
+      if (player.nfc.canWrite)
+        const DiffuseMenuItem(value: _SongAction.writeNfc, child: Text('写入 NFC 贴纸')),
     ],
   );
 }

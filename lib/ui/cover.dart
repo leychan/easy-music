@@ -13,7 +13,10 @@ class Cover extends StatelessWidget {
     this.radius = 8,
     this.icon = Icons.music_note_rounded,
     this.urlResolved = false,
-  }) : _isThumbnail = false;
+  }) : _isThumbnail = false,
+       cacheWidth = null,
+       placeholderColor = null,
+       placeholderIconColor = null;
 
   /// 固定大小的列表封面按屏幕实际像素宽度解码。
   const Cover.thumbnail({
@@ -23,6 +26,9 @@ class Cover extends StatelessWidget {
     this.radius = 8,
     this.icon = Icons.music_note_rounded,
     this.urlResolved = false,
+    this.cacheWidth,
+    this.placeholderColor,
+    this.placeholderIconColor,
   }) : _isThumbnail = true;
 
   final String url;
@@ -31,17 +37,23 @@ class Cover extends StatelessWidget {
   final IconData icon;
   /// 调用方已通过 `resolveCoverUrl` / `song.coverUrl` 规范化地址时跳过重复解析。
   final bool urlResolved;
+  /// 列表外层可预先算好物理像素解码宽与占位配色，避免每行重复查询 MediaQuery / Theme。
+  final int? cacheWidth;
+  final Color? placeholderColor;
+  final Color? placeholderIconColor;
   final bool _isThumbnail;
 
   Widget _placeholder(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
+    final colors = placeholderColor == null || placeholderIconColor == null
+        ? Theme.of(context).colorScheme
+        : null;
     return ColoredBox(
-      color: colors.surfaceContainerHighest,
+      color: placeholderColor ?? colors!.surfaceContainerHighest,
       child: Center(
         child: Icon(
           icon,
           size: (size ?? 40) * 0.45,
-          color: colors.onSurfaceVariant,
+          color: placeholderIconColor ?? colors!.onSurfaceVariant,
         ),
       ),
     );
@@ -50,6 +62,10 @@ class Cover extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final image = urlResolved ? url : resolveCoverUrl(url);
+    final decodeWidth = _isThumbnail
+        ? (cacheWidth ?? (size! * MediaQuery.devicePixelRatioOf(context)).ceil())
+        : null;
+    // 保持 ClipRRect 稳定包裹在封面外层，避免每张图解码完成瞬间动态切换渲染层结构造成抖动。
     return ClipRRect(
       borderRadius: BorderRadius.circular(radius),
       child: SizedBox(
@@ -59,8 +75,9 @@ class Cover extends StatelessWidget {
             ? _placeholder(context)
             : Image(
                 image: ResizeImage.resizeIfNeeded(
-                  _isThumbnail ? (size! * MediaQuery.devicePixelRatioOf(context)).ceil() : null,
-                  null, CoverImage(image),
+                  decodeWidth,
+                  null,
+                  CoverImage(image),
                 ),
                 fit: BoxFit.cover,
                 // 列表缩略图已按 1:1 物理像素解码，用 low 过滤省去 GPU mipmap 生成开销。

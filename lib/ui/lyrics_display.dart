@@ -142,6 +142,9 @@ class _SyncedLyricsState extends State<SyncedLyrics>
   }
 
   void _updatePosition(Duration playbackPosition) {
+    // 队列浮层等遮挡暂停底层 TickerMode 时，同时跳过 200ms 进度流驱动的歌词切行与重绘；
+    // 遮挡关闭后 didChangeDependencies 会立刻补齐最新位置。
+    if (!_tickerEnabled) return;
     final effective = _effectivePosition(playbackPosition);
     final active = activeLyricIndex(widget.lines, effective);
     if (active != _active) {

@@ -11,6 +11,7 @@ import '../account/account.dart';
 import '../account/kugou/kugou_auth.dart';
 import '../music/music_library.dart';
 import '../music/song.dart';
+import '../nfc/nfc_playback.dart';
 import '../player/lyrics.dart';
 import '../player/playback.dart';
 import '../player/session_store.dart';
@@ -34,13 +35,22 @@ import 'search_page.dart';
 enum _DesktopAction { mini, lyrics }
 
 class PlayerPage extends StatefulWidget {
-  const PlayerPage({super.key, required this.player, this.appearance, this.account, this.sessionStore});
+  const PlayerPage({
+    super.key,
+    required this.player,
+    this.appearance,
+    this.account,
+    this.library,
+    this.sessionStore,
+  });
 
   final Playback player;
   final Appearance? appearance;
   final SessionStore? sessionStore;
   @visibleForTesting
   final Account? account;
+  @visibleForTesting
+  final MusicLibrary? library;
 
   @override
   State<PlayerPage> createState() => _PlayerPageState();
@@ -48,7 +58,7 @@ class PlayerPage extends StatefulWidget {
 
 class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   late final _account = widget.account ?? Account();
-  late final _library = MusicLibrary(_account, store: widget.sessionStore);
+  late final _library = widget.library ?? MusicLibrary(_account, store: widget.sessionStore);
   // 桌面切换标签会重建路由，用同一个存储保留发现页的滚动位置。
   final _discoverScroll = PageStorageBucket();
   final _section = ValueNotifier(AppSection.discover);
@@ -64,6 +74,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   Timer? _desktopNextLineTimer;
   late final StreamSubscription<String?> _metadataEvents;
   StreamSubscription<String?>? _notificationTracks;
+  StreamSubscription<String>? _nfcUris;
+  int _nfcRequestId = 0;
   (String, int, int)? _metadataTrack;
   String? _desktopLyricsSource;
   String? _desktopLine;
@@ -100,11 +112,63 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       });
       player.refreshNotificationFavorite();
     }
+    if (player.nfc.isPlatformSupported) {
+      _nfcUris = player.nfc.incomingUris.listen((uri) => unawaited(_handleNfcUri(uri)));
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _notifyStartupIssues();
       _checkPlaybackNotifications();
+      if (player.nfc.isPlatformSupported) {
+        unawaited(player.nfc.initialize());
+      }
     });
+  }
+
+  /// 等待账号凭据恢复完成后再处理冷启动 NFC 播放，避免在线/云盘歌曲误判为未登录。
+  Future<void> _waitForAccountReady() async {
+    if (!_account.loading) return;
+    final completer = Completer<void>();
+    void listener() {
+      if (!_account.loading && !completer.isCompleted) {
+        completer.complete();
+      }
+    }
+    _account.addListener(listener);
+    try {
+      if (!_account.loading) return;
+      await completer.future.timeout(
+        const Duration(seconds: 5),
+        onTimeout: () {},
+      );
+    } finally {
+      _account.removeListener(listener);
+    }
+  }
+
+  Future<void> _handleNfcUri(String rawUri) async {
+    // 二次安全门控：仅在 NFC 贴纸播放开关处于开启状态时执行。
+    if (!mounted || !player.nfc.enabled.value) return;
+    final requestId = ++_nfcRequestId;
+    if (_account.loading) {
+      await _waitForAccountReady();
+      if (!mounted || requestId != _nfcRequestId || !player.nfc.enabled.value) return;
+    }
+    final result = await playNfcUri(
+      rawUri,
+      library: _library,
+      player: player,
+      account: _account,
+    );
+    if (!mounted || requestId != _nfcRequestId) return;
+    switch (result.outcome.state) {
+      case PlaybackStateKind.started:
+        _showMessage('正在播放「${result.displayTitle}」');
+      case PlaybackStateKind.unavailable:
+        _showMessage(result.outcome.notice ?? '这首歌暂不可播放，可能需要酷狗会员或受版权限制。');
+      case PlaybackStateKind.failed:
+        _showMessage(result.outcome.notice ?? '无法播放这首 NFC 贴纸歌曲。');
+    }
   }
 
   Future<void> _toggleNotificationFavorite(Track track) async {
@@ -188,8 +252,9 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       player.onToggleNotificationFavorite = null;
       player.refreshNotificationFavorite();
     }
+    unawaited(_nfcUris?.cancel());
     _account.removeListener(_accountChanged);
-    _library.dispose();
+    if (widget.library == null) _library.dispose();
     if (widget.account == null) _account.dispose();
     _section.dispose();
     _desktopSearch.dispose();

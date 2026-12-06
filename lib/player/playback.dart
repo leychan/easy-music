@@ -8,6 +8,7 @@ import 'package:flutter/services.dart' show PlatformException;
 import 'package:just_audio/just_audio.dart' as audio;
 import 'package:synchronized/synchronized.dart';
 
+import '../nfc/nfc_controller.dart';
 import 'audio_cache.dart';
 import 'audio_quality.dart';
 import 'session_store.dart';
@@ -37,7 +38,8 @@ class QueuePreparation {
 
 /// 界面与系统媒体控制共用这个队列和播放器。
 class Playback extends BaseAudioHandler {
-  Playback(this._store, {this.audioCache}) {
+  Playback(this._store, {this.audioCache, NfcController? nfc})
+    : nfc = nfc ?? NfcController(_store) {
     // playerEvent 同时包含播放状态与引擎的进度、曲目变更。
     _player.playerEventStream.listen((event) {
       final state = event.playbackEvent.processingState;
@@ -63,6 +65,7 @@ class Playback extends BaseAudioHandler {
   }
 
   final SessionStore _store;
+  final NfcController nfc;
   final AudioCache? audioCache;
   final _player = audio.AudioPlayer();
   final _commands = Lock();

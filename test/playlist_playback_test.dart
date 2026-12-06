@@ -361,7 +361,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(player.playbackState.value.queueIndex, 1);
 
-    await tester.tap(find.byTooltip('从队列移除').first);
+    await tester.tap(find.bySemanticsLabel('从队列移除').first);
     await tester.pumpAndSettle();
     expect(player.tracks.value.map((track) => track.id), ['q2']);
     expect(player.playbackState.value.queueIndex, 0);

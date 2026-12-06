@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:audio_service/audio_service.dart';
 import 'package:easy_music/account/account.dart';
@@ -10,11 +11,14 @@ import 'package:easy_music/player/playback.dart';
 import 'package:easy_music/player/session_store.dart';
 import 'package:easy_music/player/stem_mixer.dart';
 import 'package:easy_music/player/track.dart';
+import 'package:easy_music/ui/app_background.dart';
 import 'package:easy_music/ui/compact_icon_button.dart';
+import 'package:easy_music/ui/cover_image.dart';
 import 'package:easy_music/ui/glass_surface.dart';
 import 'package:easy_music/ui/lyrics_display.dart';
 import 'package:easy_music/ui/now_playing.dart';
 import 'package:easy_music/ui/queue_panel.dart';
+import 'package:easy_music/ui/song_tile.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:sqlite3/sqlite3.dart';
@@ -127,12 +131,35 @@ void main() {
 
       final listFinder = find.descendant(
         of: find.byType(PlaybackQueuePanel),
-        matching: find.byType(ReorderableListView),
+        matching: find.byType(QueueReorderableList),
       );
       expect(listFinder, findsOneWidget);
-      final listWidget = tester.widget<ReorderableListView>(listFinder);
-      expect(listWidget.itemExtent, isNotNull);
+      final listWidget = tester.widget<QueueReorderableList>(listFinder);
+      expect(listWidget.itemExtent, greaterThanOrEqualTo(64));
       expect(listWidget.scrollCacheExtent, const ScrollCacheExtent.pixels(250));
+      // 彻底移除重型 ReorderableListView / SliverReorderableList，改由极简 ListView.builder 驱动。
+      expect(find.byType(ReorderableListView), findsNothing);
+      expect(find.byType(SliverReorderableList), findsNothing);
+      final innerList = tester.widget<ListView>(
+        find.descendant(of: listFinder, matching: find.byType(ListView)),
+      );
+      expect(innerList.itemExtent, listWidget.itemExtent);
+      expect(innerList.clipBehavior, Clip.hardEdge);
+      expect(
+        (innerList.childrenDelegate as SliverChildBuilderDelegate)
+            .addAutomaticKeepAlives,
+        isFalse,
+      );
+      // 队列弹出层不含 BackdropFilter，底层播放页也不含每帧全屏 ImageFiltered 模糊。
+      expect(find.byType(ImageFiltered), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.byType(BackdropFilter),
+        ),
+        findsNothing,
+      );
+      expect(tester.widget<BottomSheet>(find.byType(BottomSheet)).clipBehavior, Clip.none);
       // 滚动列表外层不再额外包裹 RepaintBoundary，避免 120Hz 滑动每帧多出一层整屏离屏重绘。
       final scrollbarFinder = find.descendant(
         of: find.byType(PlaybackQueuePanel),
@@ -157,22 +184,14 @@ void main() {
         findsNothing,
       );
 
-      // 队列行已轻量化：不含重型 ListTile、IconButton、Tooltip，移除使用 CompactIconButton。
+      // 队列行已彻底轻量化：不含 ListTile、IconButton、Tooltip、RawTooltip、InkWell 与 Focus。
       expect(find.descendant(of: listFinder, matching: find.byType(ListTile)), findsNothing);
       expect(find.descendant(of: listFinder, matching: find.byType(IconButton)), findsNothing);
       expect(find.descendant(of: listFinder, matching: find.byType(Tooltip)), findsNothing);
+      expect(find.descendant(of: listFinder, matching: find.byType(RawTooltip)), findsNothing);
+      expect(find.descendant(of: listFinder, matching: find.byType(InkWell)), findsNothing);
+      expect(find.descendant(of: listFinder, matching: find.byType(Focus)), findsNothing);
       expect(find.descendant(of: listFinder, matching: find.byType(CompactIconButton)), findsWidgets);
-      // 移动端拖拽手柄使用轻量 Semantics，不再额外挂载 RawTooltip。
-      expect(
-        find.descendant(
-          of: find.descendant(
-            of: listFinder,
-            matching: find.byType(ReorderableDragStartListener),
-          ),
-          matching: find.byType(RawTooltip),
-        ),
-        findsNothing,
-      );
       // 仅当前选中行挂载 GlassHighlight，未选中行不重复包裹。
       expect(find.descendant(of: listFinder, matching: find.byType(GlassHighlight)), findsOneWidget);
 
@@ -192,6 +211,225 @@ void main() {
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.byType(PlaybackQueuePanel), findsNothing);
       expect(tester.binding.transientCallbackCount, 1);
+    });
+
+    testWidgets('250 首长队列打开并拖拽手柄排序正常生效，浮层打开期间底层进度条暂停重绘', (tester) async {
+      tester.view
+        ..physicalSize = const Size(390 * 3, 844 * 3)
+        ..devicePixelRatio = 3;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(() => tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed));
+
+      final store = SessionStore(':memory:');
+      final player = _ControlledPlayback(store);
+      final account = Account();
+      final library = MusicLibrary(account, store: store);
+      addTearDown(library.dispose);
+      addTearDown(account.dispose);
+      addTearDown(player.positions.close);
+      addTearDown(store.close);
+
+      final items = [
+        for (var i = 0; i < 250; i++)
+          Track(
+            id: 'long-$i',
+            title: '长队列曲目 $i',
+            artist: '测试歌手 $i',
+            source: Uri.parse('https://example.org/$i.mp3'),
+            duration: const Duration(minutes: 4),
+          ),
+      ];
+      player.tracks.value = items;
+      player.mediaItem.add(const MediaItem(
+        id: 'long-180',
+        title: '长队列曲目 180',
+        duration: Duration(minutes: 4),
+      ));
+      player.setPosition(const Duration(seconds: 10), emit: false);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpWidget(MaterialApp(
+        theme: ThemeData(platform: TargetPlatform.android),
+        home: NowPlayingPage(player: player, library: library),
+      ));
+      player.playbackState.add(PlaybackState(
+        playing: true,
+        processingState: AudioProcessingState.ready,
+        queueIndex: 180,
+      ));
+      await tester.pump();
+      expect(find.text('00:10'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('播放队列'));
+      await tester.pumpAndSettle();
+
+      final listFinder = find.byType(QueueReorderableList);
+      expect(listFinder, findsOneWidget);
+      expect(find.text('250 首'), findsOneWidget);
+      expect(find.descendant(of: listFinder, matching: find.text('长队列曲目 180')), findsOneWidget);
+      expect(find.descendant(of: listFinder, matching: find.text('长队列曲目 0')), findsNothing);
+
+      // 队列浮层打开期间底层播放进度推进，进度条文案保持冻结不触发底层重绘。
+      player.setPosition(const Duration(seconds: 45));
+      await tester.pump();
+      expect(find.text('00:10'), findsOneWidget);
+      expect(find.text('00:45'), findsNothing);
+
+      // 按住第 180 首右侧拖拽手柄向下拖动 2 行，验证排序准确回调 moveTrack。
+      final row180 = find.byKey(const ValueKey('long-180'));
+      final handle180 = find.descendant(
+        of: row180,
+        matching: find.byIcon(Icons.drag_handle_rounded),
+      );
+      final rowHeight = tester.widget<QueueReorderableList>(listFinder).itemExtent;
+      final gesture = await tester.startGesture(tester.getCenter(handle180));
+      await tester.pump();
+      await gesture.moveBy(Offset(0, rowHeight * 2));
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      expect(player.tracks.value[180].id, 'long-181');
+      expect(player.tracks.value[181].id, 'long-182');
+      expect(player.tracks.value[182].id, 'long-180');
+
+      // 关闭队列浮层后底层进度条立即同步至最新时间 00:45。
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byType(PlaybackQueuePanel), findsNothing);
+      expect(find.text('00:45'), findsOneWidget);
+    });
+
+    testWidgets('队列行与歌曲列表行使用完全一致的缩略图缓存键（150 尺寸 + 物理像素解码宽）', (tester) async {
+      const songCover = 'http://c1.kgimg.com/stdmusic/{size}/20260101/cache_hit.jpg';
+      const trackArt = 'https://imge.kugou.com/stdmusic/480/20260101/cache_hit.jpg';
+      final store = SessionStore(':memory:');
+      final player = _ControlledPlayback(store);
+      addTearDown(player.positions.close);
+      addTearDown(store.close);
+      player.tracks.value = [
+        Track(
+          id: 'cache-1',
+          title: '缓存命中测试曲',
+          source: Uri.parse('https://example.org/cache.mp3'),
+          artUri: Uri.parse(trackArt),
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(platform: TargetPlatform.android),
+          home: MediaQuery(
+            data: const MediaQueryData(devicePixelRatio: 3),
+            child: Scaffold(
+              body: Column(
+                children: [
+                  const SongTile(
+                    song: Song(hash: 'CACHE1', title: '缓存命中测试曲', albumImage: songCover),
+                  ),
+                  Expanded(
+                    child: PlaybackQueuePanel(
+                      player: player,
+                      sheet: true,
+                      onSelect: (_, _) async {},
+                      onRemove: (_) async {},
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final songImage = tester.widget<Image>(
+        find.descendant(of: find.byType(SongTile), matching: find.byType(Image)),
+      ).image as ResizeImage;
+      final queueImage = tester.widget<Image>(
+        find.descendant(of: find.byType(QueueReorderableList), matching: find.byType(Image)),
+      ).image as ResizeImage;
+
+      expect(songImage.width, 132);
+      expect(queueImage.width, 132);
+      expect(songImage.imageProvider, isA<CoverImage>());
+      expect(queueImage.imageProvider, songImage.imageProvider);
+    });
+
+    testWidgets('StageBackdrop 与 NowPlayingArtwork 预烘焙缓存生效且无每帧全屏模糊', (tester) async {
+      StageBackdrop.clearBakedCache();
+      NowPlayingArtwork.clearBakedCache();
+      addTearDown(() {
+        StageBackdrop.clearBakedCache();
+        NowPlayingArtwork.clearBakedCache();
+      });
+
+      const testUrl = 'https://example.org/prebake-stage-cover.jpg';
+      final key = await ResizeImage(
+        const CoverImage(testUrl),
+        width: StageBackdrop.decodeWidth,
+      ).obtainKey(ImageConfiguration.empty);
+      final sourceImage = await tester.runAsync(() async {
+        final recorder = ui.PictureRecorder();
+        final canvas = Canvas(recorder);
+        canvas.drawRect(
+          const Rect.fromLTWH(0, 0, 80, 80),
+          Paint()..color = const Color(0xFFCC6688),
+        );
+        final picture = recorder.endRecording();
+        try {
+          return await picture.toImage(80, 80);
+        } finally {
+          picture.dispose();
+        }
+      });
+      PaintingBinding.instance.imageCache.putIfAbsent(
+        key,
+        () => OneFrameImageStreamCompleter(
+          Future.value(ImageInfo(image: sourceImage!)),
+        ),
+      );
+      addTearDown(() => PaintingBinding.instance.imageCache.evict(key));
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: AppBackground(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  StageBackdrop(artwork: testUrl),
+                  Center(
+                    child: NowPlayingArtwork(url: '', size: 160, onTap: null),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
+      await tester.pump();
+
+      // 无每帧全屏 ImageFiltered；背景模糊与渐隐封面均命中预烘焙纹理，弥散背景保持原生实时渐变。
+      expect(find.byType(ImageFiltered), findsNothing);
+      expect(StageBackdrop.bakedCacheCount, 1);
+      expect(NowPlayingArtwork.bakedCacheCount, 1);
+      final backdropRaw = tester.widget<RawImage>(
+        find.descendant(of: find.byType(StageBackdrop), matching: find.byType(RawImage)),
+      );
+      expect(backdropRaw.image?.width, 96);
+      expect(backdropRaw.image?.height, 96);
+      expect(
+        find.descendant(of: find.byType(NowPlayingArtwork), matching: find.byType(RawImage)),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: find.byType(NowPlayingArtwork), matching: find.byType(ShaderMask)),
+        findsNothing,
+      );
     });
 
     test('resolveThumbnailCoverUrl 复用酷狗 150 缩略图缓存且不改动非酷狗地址', () {

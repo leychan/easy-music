@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 
 import '../account/account.dart';
+import '../nfc/nfc_ui.dart';
 import '../player/playback.dart';
 import 'app_dialog.dart';
 import 'appearance.dart';
@@ -116,6 +117,7 @@ class SettingsPage extends StatelessWidget {
                 }
               },
             ),
+          if (player.nfc.isPlatformSupported) NfcSettingsTile(nfc: player.nfc),
           ListenableBuilder(
             listenable: account,
             builder: (context, _) => SwitchListTile(

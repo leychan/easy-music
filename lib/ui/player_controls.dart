@@ -456,6 +456,7 @@ class _PlaybackSeekBarState extends State<PlaybackSeekBar> {
   Future<Duration?>? _chorusFuture;
   Duration? _chorusStart;
   bool _listeningLibrary = false;
+  bool _tickerEnabled = true;
 
   @override
   void initState() {
@@ -465,6 +466,17 @@ class _PlaybackSeekBarState extends State<PlaybackSeekBar> {
     _timeSeconds = ValueNotifier(_secondsFor(initialMs));
     _listenPosition();
     _syncChorus(reset: true);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final wasEnabled = _tickerEnabled;
+    _tickerEnabled = TickerMode.valuesOf(context).enabled;
+    if (_tickerEnabled && !wasEnabled) {
+      // 队列浮层等遮挡关闭后立刻同步进度条与时间文案。
+      _applyPosition(widget.player.position, force: true);
+    }
   }
 
   @override
@@ -518,7 +530,7 @@ class _PlaybackSeekBarState extends State<PlaybackSeekBar> {
   }
 
   void _applyPosition(Duration position, {bool force = false}) {
-    if (_dragPosition != null) return;
+    if (_dragPosition != null || (!force && !_tickerEnabled)) return;
     final ms = position.inMilliseconds.toDouble();
     final nextSeconds = _secondsFor(ms);
     final secondsChanged = nextSeconds != _timeSeconds.value;

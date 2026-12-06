@@ -3,9 +3,8 @@ import 'package:material_ui/material_ui.dart';
 /// 列表行内专用的轻量图标按钮。
 ///
 /// 相比标准 [IconButton]（内部挂载 ButtonStyleButton、WidgetStatesController、
-/// 独立 Material 与多层样式合并），直接复用外层 Material 绘制圆形水波纹；
-/// 在触摸端跳过 [Tooltip] 的主题解析与弹窗盒构建并禁用长按提示手势，
-/// 仅保留轻量 [RawTooltip] 语义节点，兼顾性能、无障碍与桌面端悬停提示。
+/// 独立 Material 与多层样式合并），在桌面端复用外层 Material 绘制圆形水波纹与悬停提示；
+/// 在触摸端直接使用无状态 [GestureDetector]，省去每行的 FocusNode、MouseRegion 与水波纹状态。
 class CompactIconButton extends StatelessWidget {
   const CompactIconButton({
     super.key,
@@ -16,6 +15,7 @@ class CompactIconButton extends StatelessWidget {
     this.iconSize = 24,
     this.color,
     this.selected = false,
+    this.omitTouchTooltip = false,
   });
 
   final String tooltip;
@@ -25,6 +25,9 @@ class CompactIconButton extends StatelessWidget {
   final double iconSize;
   final Color? color;
   final bool selected;
+  /// 为 true 时触摸端直接用无状态 [Semantics]，跳过 [RawTooltip] 的
+  /// SingleTickerProviderStateMixin 与 OverlayPortal 开销（适合 200+ 行高频滚动列表）。
+  final bool omitTouchTooltip;
 
   static Widget _emptyTooltip(BuildContext _, Animation<double> _) =>
       const SizedBox.shrink();
@@ -38,31 +41,58 @@ class CompactIconButton extends StatelessWidget {
     final foreground = enabled
         ? (color ?? colors.onSurfaceVariant)
         : colors.onSurface.withValues(alpha: 0.38);
-    final button = Semantics(
-      button: true,
-      enabled: enabled,
-      selected: selected ? true : null,
-      child: SizedBox.square(
-        dimension: size,
-        child: InkResponse(
-          onTap: onPressed,
-          radius: size / 2,
-          customBorder: const CircleBorder(),
-          child: IconTheme.merge(
-            data: IconThemeData(size: iconSize, color: foreground),
-            child: Center(child: icon),
-          ),
-        ),
-      ),
+    final iconContent = Center(
+      child: icon is Icon && (icon as Icon).color == null && (icon as Icon).size == null
+          ? Icon((icon as Icon).icon, size: iconSize, color: foreground)
+          : IconTheme.merge(
+              data: IconThemeData(size: iconSize, color: foreground),
+              child: icon,
+            ),
     );
     if (desktop) {
-      return Tooltip(message: tooltip, child: button);
+      return Tooltip(
+        message: tooltip,
+        child: Semantics(
+          button: true,
+          enabled: enabled,
+          selected: selected ? true : null,
+          child: SizedBox.square(
+            dimension: size,
+            child: InkResponse(
+              onTap: onPressed,
+              radius: size / 2,
+              customBorder: const CircleBorder(),
+              child: iconContent,
+            ),
+          ),
+        ),
+      );
+    }
+    final touchTarget = GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onPressed,
+      child: SizedBox.square(dimension: size, child: iconContent),
+    );
+    if (omitTouchTooltip) {
+      return Semantics(
+        button: true,
+        enabled: enabled,
+        selected: selected ? true : null,
+        label: tooltip,
+        tooltip: tooltip,
+        child: touchTarget,
+      );
     }
     return RawTooltip(
       semanticsTooltip: tooltip,
       triggerMode: TooltipTriggerMode.manual,
       tooltipBuilder: _emptyTooltip,
-      child: button,
+      child: Semantics(
+        button: true,
+        enabled: enabled,
+        selected: selected ? true : null,
+        child: touchTarget,
+      ),
     );
   }
 }
