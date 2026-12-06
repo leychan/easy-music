@@ -40,7 +40,7 @@ class SessionStore {
         'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 500;',
       );
       final version = _database.select('PRAGMA user_version').single['user_version'] as int;
-      if (version < 2) _migrate();
+      if (version < 3) _migrate();
     } catch (_) {
       _database.close();
       rethrow;
@@ -71,6 +71,15 @@ class SessionStore {
       if (version < 2) {
         _addMissingColumns('playback', {'revision': 'INTEGER NOT NULL DEFAULT 0'});
         _database.execute('PRAGMA user_version = 2');
+      }
+      if (version < 3) {
+        _database.execute('''
+          CREATE TABLE IF NOT EXISTS lyric_offsets (
+            track_id TEXT PRIMARY KEY,
+            offset_ms INTEGER NOT NULL
+          );
+        ''');
+        _database.execute('PRAGMA user_version = 3');
       }
       _database.execute('COMMIT');
     } catch (_) {
@@ -123,6 +132,10 @@ class SessionStore {
         name TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS lyric_offsets (
+        track_id TEXT PRIMARY KEY,
+        offset_ms INTEGER NOT NULL
+      );
     ''');
   }
 
@@ -146,6 +159,29 @@ class SessionStore {
     'ON CONFLICT(name) DO UPDATE SET value = excluded.value',
     [name, value],
   );
+
+  /// 读取单首歌曲持久化的歌词时间偏移，未设置时返回零偏移。
+  Duration readLyricOffset(String trackId) {
+    final row = _database.select(
+      'SELECT offset_ms FROM lyric_offsets WHERE track_id = ?',
+      [trackId],
+    ).firstOrNull;
+    final ms = row?['offset_ms'] as int?;
+    return ms == null ? Duration.zero : Duration(milliseconds: ms);
+  }
+
+  /// 保存单首歌曲的歌词时间偏移；归零时删除记录，避免无效数据堆积。
+  void saveLyricOffset(String trackId, Duration offset) {
+    if (offset == Duration.zero) {
+      _database.execute('DELETE FROM lyric_offsets WHERE track_id = ?', [trackId]);
+      return;
+    }
+    _database.execute(
+      'INSERT INTO lyric_offsets (track_id, offset_ms) VALUES (?, ?) '
+      'ON CONFLICT(track_id) DO UPDATE SET offset_ms = excluded.offset_ms',
+      [trackId, offset.inMilliseconds],
+    );
+  }
 
   void _addMissingColumns(String table, Map<String, String> definitions) {
     final columns = {for (final row in _database.select('PRAGMA table_info($table)')) row['name']};

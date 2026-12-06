@@ -100,7 +100,7 @@ void main() {
     old.close();
     final store = SessionStore(path);
     final schema = sqlite3.open(path);
-    expect(schema.select('PRAGMA user_version').single['user_version'], 2);
+    expect(schema.select('PRAGMA user_version').single['user_version'], 3);
     expect(schema.select('PRAGMA journal_mode').single['journal_mode'], 'wal');
     schema.close();
     expect(

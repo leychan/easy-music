@@ -1,9 +1,12 @@
 import 'dart:math' as math;
+import 'dart:ui' show lerpDouble;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../music/song.dart' show resolveThumbnailCoverUrl;
 import '../player/playback.dart';
 import '../player/track.dart';
+import 'compact_icon_button.dart';
 import 'cover.dart';
 import 'diffuse_menu.dart';
 import 'glass_surface.dart';
@@ -110,15 +113,11 @@ class PlaybackQueuePanel extends StatefulWidget {
 }
 
 class _PlaybackQueuePanelState extends State<PlaybackQueuePanel> {
-  static const _tilePadding = EdgeInsets.symmetric(horizontal: 8, vertical: 2);
-  final _scroll = ScrollController();
-  final _prototypeKey = GlobalKey();
-
-  @override
-  void initState() {
-    super.initState();
-    _locateCurrentTrack();
-  }
+  static const _radius = BorderRadius.all(Radius.circular(12));
+  static const _tilePadding = EdgeInsets.symmetric(horizontal: 8, vertical: 4);
+  ScrollController? _scroll;
+  double _rowExtent = 64;
+  EdgeInsets _listPadding = EdgeInsets.zero;
 
   @override
   void didUpdateWidget(covariant PlaybackQueuePanel oldWidget) {
@@ -126,26 +125,88 @@ class _PlaybackQueuePanelState extends State<PlaybackQueuePanel> {
     if (widget.locateRequest != oldWidget.locateRequest) _locateCurrentTrack();
   }
 
+  /// 按当前主题字体与平台密度确定固定行高，既避免逐项测量又能首帧直接定位。
+  double _measureRowExtent(BuildContext context) {
+    final theme = Theme.of(context);
+    final density = theme.visualDensity.baseSizeAdjustment;
+    final scaler = MediaQuery.textScalerOf(context);
+    final title = theme.textTheme.bodyLarge;
+    final subtitle = theme.textTheme.bodyMedium;
+    final titleSize = scaler.scale(title?.fontSize ?? 16) * (title?.height ?? 1.4);
+    final subtitleSize = scaler.scale(subtitle?.fontSize ?? 14) * (subtitle?.height ?? 1.3);
+    final textHeight = titleSize + subtitleSize + 10;
+    return math.max(64 + density.dy, textHeight).ceilToDouble();
+  }
+
+  double _targetOffsetFor({
+    required int? current,
+    required int count,
+    required double rowExtent,
+    required EdgeInsets padding,
+    required double viewportHeight,
+  }) {
+    if (current == null || current < 0 || current >= count || viewportHeight <= 0) {
+      return 0;
+    }
+    final maxExtent = math.max(0.0, count * rowExtent + padding.vertical - viewportHeight);
+    final centered = (current + 0.5) * rowExtent + padding.top - viewportHeight / 2;
+    return centered.clamp(0.0, maxExtent);
+  }
+
+  ScrollController _ensureScrollController({
+    required int? current,
+    required int count,
+    required double rowExtent,
+    required EdgeInsets padding,
+    required double viewportHeight,
+  }) {
+    // 首次打开队列时直接按当前歌曲计算初始偏移，避免首帧从第 0 首构建完再跳帧重建。
+    return _scroll ??= ScrollController(
+      initialScrollOffset: _targetOffsetFor(
+        current: current,
+        count: count,
+        rowExtent: rowExtent,
+        padding: padding,
+        viewportHeight: viewportHeight,
+      ),
+    );
+  }
+
   void _locateCurrentTrack() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scroll.hasClients) return;
+      final scroll = _scroll;
+      if (!mounted || scroll == null || !scroll.hasClients) return;
       final player = widget.player;
       final index = player.playbackState.value.queueIndex;
-      if (index == null || index < 0 || index >= player.tracks.value.length) return;
-      final rowHeight = _prototypeKey.currentContext?.size?.height;
-      if (rowHeight == null) return;
-
-      // 列表只构建可见附近的歌曲，用实际测量的行高直接定位远处的歌曲。
-      final position = _scroll.position;
-      final centered = (index + 0.5) * rowHeight - position.viewportDimension / 2;
+      final count = player.tracks.value.length;
+      if (index == null || index < 0 || index >= count) return;
+      final position = scroll.position;
+      final centered = (index + 0.5) * _rowExtent + _listPadding.top - position.viewportDimension / 2;
       final offset = centered.clamp(position.minScrollExtent, position.maxScrollExtent);
-      if (offset != position.pixels) _scroll.jumpTo(offset);
+      if (offset != position.pixels) scroll.jumpTo(offset);
     });
   }
 
+  Widget _proxyDecorator(Widget child, int index, Animation<double> animation) =>
+      AnimatedBuilder(
+        animation: animation,
+        builder: (context, child) {
+          final t = Curves.easeInOut.transform(animation.value);
+          final elevation = lerpDouble(0, 6, t)!;
+          return Material(
+            elevation: elevation,
+            color: Theme.of(context).colorScheme.surfaceContainerHigh,
+            borderRadius: _radius,
+            clipBehavior: Clip.antiAlias,
+            child: child,
+          );
+        },
+        child: child,
+      );
+
   @override
   void dispose() {
-    _scroll.dispose();
+    _scroll?.dispose();
     super.dispose();
   }
 
@@ -153,6 +214,15 @@ class _PlaybackQueuePanelState extends State<PlaybackQueuePanel> {
   Widget build(BuildContext context) {
     final player = widget.player;
     final theme = Theme.of(context);
+    final rowExtent = _measureRowExtent(context);
+    _rowExtent = rowExtent;
+    final listPadding = widget.sheet
+        ? const EdgeInsets.fromLTRB(12, 0, 12, 12)
+        : pageScrollPadding(
+            context,
+            const EdgeInsets.fromLTRB(10, 0, 10, 12),
+          );
+    _listPadding = listPadding;
     return ValueListenableBuilder(
       valueListenable: player.tracks,
       builder: (context, tracks, _) => StreamBuilder<int?>(
@@ -208,98 +278,164 @@ class _PlaybackQueuePanelState extends State<PlaybackQueuePanel> {
                       ),
               ),
               Expanded(
-                child: Scrollbar(
-                  controller: _scroll,
-                  child: ReorderableListView.builder(
-                    scrollController: _scroll,
-                    buildDefaultDragHandles: false,
-                    padding: widget.sheet
-                        ? const EdgeInsets.fromLTRB(12, 0, 12, 12)
-                        : pageScrollPadding(
-                            context,
-                            const EdgeInsets.fromLTRB(10, 0, 10, 12),
-                          ),
-                    prototypeItem: ListTile(
-                      key: _prototypeKey,
-                      contentPadding: _tilePadding,
-                      title: const Text('歌曲', maxLines: 1),
-                      subtitle: const Text('歌手', maxLines: 1),
-                    ),
-                    itemCount: tracks.length,
-                    onReorderItem: (from, to) => runPlayerAction(
-                      context,
-                      () => player.moveTrack(tracks[from].id, tracks[to].id),
-                    ),
-                    itemBuilder: (_, index) {
-                      final track = tracks[index];
-                      final selected = index == current;
-                      final radius = BorderRadius.circular(12);
-                      final tile = Material(
-                        type: MaterialType.transparency,
-                        child: ListTile(
-                          selected: selected,
-                          selectedColor: theme.colorScheme.onPrimaryContainer,
-                          selectedTileColor: Colors.transparent,
-                          shape: RoundedRectangleBorder(borderRadius: radius),
-                          contentPadding: _tilePadding,
-                          leading: Cover.thumbnail(
-                            url: track.artUri?.toString() ?? '',
-                            size: 44,
-                            radius: 8,
-                            icon: track.isLocal
-                                ? Icons.music_note_rounded
-                                : Icons.link_rounded,
-                          ),
-                          title: Text(
-                            track.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          subtitle: Text(
-                            track.artist.isEmpty
-                                ? (track.isLocal ? '本地文件' : track.source.host)
-                                : track.artist,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          onTap: () => widget.onSelect(context, track),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              IconButton(
-                                tooltip: '从队列移除',
-                                icon: const Icon(Icons.close_rounded),
-                                onPressed: () => widget.onRemove(track),
-                              ),
-                              if (tracks.length > 1)
-                                ReorderableDragStartListener(
-                                  index: index,
-                                  child: const Tooltip(
-                                    message: '拖动排序',
-                                    child: SizedBox.square(
-                                      dimension: 40,
-                                      child: Icon(Icons.drag_handle_rounded),
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          ),
+                // 不在高频滚动列表外层套 RepaintBoundary，避免每帧整屏离屏重绘和合成拖慢 120fps；
+                // 静态底图已由 AppBackground 独立缓存，单行隔离交给列表项自身的 RepaintBoundary。
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final scroll = _ensureScrollController(
+                      current: current,
+                      count: tracks.length,
+                      rowExtent: rowExtent,
+                      padding: listPadding,
+                      viewportHeight: constraints.maxHeight,
+                    );
+                    return Scrollbar(
+                      controller: scroll,
+                      child: ReorderableListView.builder(
+                        scrollController: scroll,
+                        buildDefaultDragHandles: false,
+                        padding: listPadding,
+                        itemExtent: rowExtent,
+                        // ReorderableListView 每项自带重型包装与 InheritedTheme 捕获，
+                        // 保持 250px 适中预热窗口，避免同时挂载过多离屏项和集中解码封面。
+                        scrollCacheExtent: const ScrollCacheExtent.pixels(250),
+                        proxyDecorator: _proxyDecorator,
+                        itemCount: tracks.length,
+                        onReorderItem: (from, to) => runPlayerAction(
+                          context,
+                          () => player.moveTrack(tracks[from].id, tracks[to].id),
                         ),
-                      );
-                      return GlassHighlight(
-                        key: ValueKey(track.id),
-                        radius: radius,
-                        enabled: selected,
-                        child: tile,
-                      );
-                    },
-                  ),
+                        itemBuilder: (_, index) {
+                          final track = tracks[index];
+                          return _QueueTrackTile(
+                            key: ValueKey(track.id),
+                            track: track,
+                            index: index,
+                            selected: index == current,
+                            canReorder: tracks.length > 1,
+                            onTap: () => widget.onSelect(context, track),
+                            onRemove: () => widget.onRemove(track),
+                          );
+                        },
+                      ),
+                    );
+                  },
                 ),
               ),
             ],
           );
         },
       ),
+    );
+  }
+}
+
+/// 轻量队列行：复用 SongTile 的低开销结构，避开 ListTile/IconButton/每行 Material 开销。
+class _QueueTrackTile extends StatelessWidget {
+  const _QueueTrackTile({
+    super.key,
+    required this.track,
+    required this.index,
+    required this.selected,
+    required this.canReorder,
+    required this.onTap,
+    required this.onRemove,
+  });
+
+  final Track track;
+  final int index;
+  final bool selected;
+  final bool canReorder;
+  final VoidCallback onTap;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final desktop = theme.platform == TargetPlatform.linux;
+    final titleStyle = selected
+        ? theme.textTheme.bodyLarge?.copyWith(color: colors.onPrimaryContainer)
+        : theme.textTheme.bodyLarge;
+    final subtitleStyle = theme.textTheme.bodyMedium?.copyWith(
+      color: selected
+          ? colors.onPrimaryContainer.withValues(alpha: 0.82)
+          : colors.onSurfaceVariant,
+    );
+    final actionColor = selected ? colors.onPrimaryContainer : colors.onSurfaceVariant;
+    final coverUrl = resolveThumbnailCoverUrl(track.artUri?.toString() ?? '');
+    final dragIcon = SizedBox.square(
+      dimension: 40,
+      child: Icon(Icons.drag_handle_rounded, color: actionColor),
+    );
+    final dragHandle = ReorderableDragStartListener(
+      index: index,
+      // 触摸端直接用无状态 Semantics，避开 RawTooltip 的 Stateful/OverlayPortal/TickerProvider 开销。
+      child: desktop
+          ? Tooltip(message: '拖动排序', child: dragIcon)
+          : Semantics(label: '拖动排序', child: dragIcon),
+    );
+    final row = Semantics(
+      selected: selected,
+      child: InkWell(
+        borderRadius: _PlaybackQueuePanelState._radius,
+        onTap: onTap,
+        child: Padding(
+          padding: _PlaybackQueuePanelState._tilePadding,
+          child: Row(
+            children: [
+              Cover.thumbnail(
+                url: coverUrl,
+                size: 44,
+                radius: 8,
+                urlResolved: true,
+                icon: track.isLocal
+                    ? Icons.music_note_rounded
+                    : Icons.link_rounded,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      track.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: titleStyle,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      track.artist.isEmpty
+                          ? (track.isLocal ? '本地文件' : track.source.host)
+                          : track.artist,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: subtitleStyle,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 4),
+              CompactIconButton(
+                tooltip: '从队列移除',
+                color: actionColor,
+                icon: const Icon(Icons.close_rounded),
+                onPressed: onRemove,
+              ),
+              if (canReorder) dragHandle,
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!selected) return row;
+    return GlassHighlight(
+      radius: _PlaybackQueuePanelState._radius,
+      enabled: true,
+      child: Material(type: MaterialType.transparency, child: row),
     );
   }
 }

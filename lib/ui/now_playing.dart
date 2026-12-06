@@ -191,8 +191,26 @@ class _NowPlayingStage extends StatefulWidget {
 
 class _NowPlayingStageState extends State<_NowPlayingStage> {
   bool _pickingLyrics = false;
+  // 用局部 ValueNotifier 仅切换底层 TickerMode，打开/关闭队列浮层时不重建整张播放页。
+  final _queueSheetOpen = ValueNotifier<bool>(false);
   bool? _showLyrics;
   Playback get player => widget.player;
+
+  Future<void> _openQueueSheet() async {
+    if (_queueSheetOpen.value) return;
+    _queueSheetOpen.value = true;
+    try {
+      await showPlaybackQueueSheet(context, player: player);
+    } finally {
+      _queueSheetOpen.value = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _queueSheetOpen.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -300,10 +318,7 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                           IconButton(
                             tooltip: '播放队列',
                             icon: const Icon(Icons.queue_music_rounded),
-                            onPressed: () => showPlaybackQueueSheet(
-                              context,
-                              player: player,
-                            ),
+                            onPressed: _openQueueSheet,
                           ),
                         ];
                         final optionBar = optionsOnLeft
@@ -401,20 +416,29 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                               )
                             else
                               Expanded(
-                                child: _NowPlaying(
-                                  track: track,
-                                  artwork: artwork,
-                                  playing: state.playing,
-                                  player: player,
-                                  library: widget.library,
-                                  onPickLyrics: _pickLyrics,
-                                  onLoadOnlineLyrics: _loadOnlineLyrics,
-                                  onToggleLyrics: toggleLyrics,
-                                  mobile: widget.mobile,
-                                  wide: wide,
-                                  showLyrics: showLyrics,
-                                  safeAreaHeight: constraints.maxHeight,
-                                  options: optionsOnLeft ? optionBar : null,
+                                // 打开播放队列浮层时局部暂停底层舞台的逐字歌词和封面动画，
+                                // 避免后台重绘与队列滑动抢占主线程，且不触发整页重建。
+                                child: ValueListenableBuilder<bool>(
+                                  valueListenable: _queueSheetOpen,
+                                  builder: (context, sheetOpen, child) => TickerMode(
+                                    enabled: !sheetOpen && TickerMode.valuesOf(context).enabled,
+                                    child: child!,
+                                  ),
+                                  child: _NowPlaying(
+                                    track: track,
+                                    artwork: artwork,
+                                    playing: state.playing,
+                                    player: player,
+                                    library: widget.library,
+                                    onPickLyrics: _pickLyrics,
+                                    onLoadOnlineLyrics: _loadOnlineLyrics,
+                                    onToggleLyrics: toggleLyrics,
+                                    mobile: widget.mobile,
+                                    wide: wide,
+                                    showLyrics: showLyrics,
+                                    safeAreaHeight: constraints.maxHeight,
+                                    options: optionsOnLeft ? optionBar : null,
+                                  ),
                                 ),
                               ),
                             if (openingTitle == null && !optionsOnLeft) optionBar,
@@ -780,6 +804,7 @@ class _NowPlayingState extends State<_NowPlaying> {
             child: SyncedLyrics(
               key: ValueKey(track.id),
               player: widget.player,
+              trackId: track.id,
               lines: _lyrics,
               stage: true,
             ),
@@ -787,21 +812,33 @@ class _NowPlayingState extends State<_NowPlaying> {
   );
 
   Future<void> _showLyricActions(Track track) async {
+    final hasLyrics = _lyrics.isNotEmpty;
+    final hasOnline = track.lyricHash != null;
     final action = await showDiffuseMenuSheet<_LyricAction>(
       context: context,
       builder: (context) => SafeArea(
         child: ListView(
           shrinkWrap: true,
           children: [
-            ListTile(
-              title: Text(_lyrics.isEmpty ? '导入歌词' : '更换歌词'),
-              onTap: () => Navigator.pop(context, _LyricAction.file),
-            ),
-            if (track.lyricHash != null)
+            if (!hasLyrics)
+              ListTile(
+                title: const Text('导入歌词'),
+                onTap: () => Navigator.pop(context, _LyricAction.file),
+              ),
+            if (hasOnline)
               ListTile(
                 title: const Text('在线歌词版本'),
                 onTap: () => Navigator.pop(context, _LyricAction.online),
               ),
+            if (hasLyrics) ...[
+              // 有歌词时去掉「更换歌词」，并将「在线歌词版本」置于歌词进度微调上方。
+              if (hasOnline) const Divider(height: 1),
+              _LyricOffsetSection(
+                player: widget.player,
+                trackId: track.id,
+                topPadding: hasOnline ? 10 : 4,
+              ),
+            ],
           ],
         ),
       ),
@@ -815,6 +852,95 @@ class _NowPlayingState extends State<_NowPlaying> {
       case null:
         break;
     }
+  }
+}
+
+/// 长按歌词弹出层中的进度微调控件：点按不关闭浮层，支持连续微调并即时生效。
+class _LyricOffsetSection extends StatelessWidget {
+  const _LyricOffsetSection({
+    required this.player,
+    required this.trackId,
+    this.topPadding = 4,
+  });
+
+  final Playback player;
+  final String trackId;
+  final double topPadding;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return ValueListenableBuilder<int>(
+      valueListenable: player.lyricOffsetListenable,
+      builder: (context, _, _) {
+        final offset = player.lyricOffsetFor(trackId);
+        final canDelay = offset > -Playback.maxLyricOffset;
+        final canAdvance = offset < Playback.maxLyricOffset;
+        return Padding(
+          padding: EdgeInsets.fromLTRB(16, topPadding, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Text('歌词进度', style: theme.textTheme.titleMedium),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      formatLyricOffset(offset),
+                      textAlign: TextAlign.center,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelLarge?.copyWith(
+                        color: offset == Duration.zero
+                            ? colors.onSurfaceVariant
+                            : colors.primary,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: offset == Duration.zero
+                        ? null
+                        : () => player.resetLyricOffset(trackId),
+                    child: const Text('重置'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: canDelay
+                          ? () => player.adjustLyricOffset(
+                                trackId,
+                                -Playback.lyricOffsetStep,
+                              )
+                          : null,
+                      child: const Text('延后 0.5s'),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FilledButton.tonal(
+                      onPressed: canAdvance
+                          ? () => player.adjustLyricOffset(
+                                trackId,
+                                Playback.lyricOffsetStep,
+                              )
+                          : null,
+                      child: const Text('提前 0.5s'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
+    );
   }
 }
 

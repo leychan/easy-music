@@ -353,11 +353,18 @@ void main() {
     final tab = find.widgetWithText(NavigationDestination, '队列');
     final list = find.byType(ReorderableListView);
     Finder queueTile(int index) => find.descendant(
-      of: list, matching: find.widgetWithText(ListTile, '队列歌曲 $index'),
+      of: list, matching: find.byKey(ValueKey('queue-$index')),
     );
     void expectVisible(int index) {
       final tile = queueTile(index);
-      expect(tester.widget<ListTile>(tile).selected, isTrue);
+      expect(
+        find.descendant(of: tile, matching: find.byType(GlassHighlight)),
+        findsOneWidget,
+      );
+      final semantics = tester.widget<Semantics>(
+        find.descendant(of: tile, matching: find.byType(Semantics)).first,
+      );
+      expect(semantics.properties.selected, isTrue);
       final viewport = tester.getRect(list);
       final row = tester.getRect(tile);
       expect(row.top, greaterThanOrEqualTo(viewport.top));
@@ -1720,7 +1727,8 @@ void main() {
     expect(artwork, findsNothing);
     await tester.longPressAt(tester.getCenter(lyrics));
     await tester.pumpAndSettle();
-    expect(find.text('更换歌词'), findsOneWidget);
+    expect(find.text('歌词进度').hitTestable(), findsOneWidget);
+    expect(find.text('更换歌词'), findsNothing);
     expect(find.text('全屏歌词'), findsNothing);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
@@ -1745,7 +1753,8 @@ void main() {
     expect(tester.getRect(lyrics).bottom, lessThanOrEqualTo(tester.getRect(controls).top));
     await tester.longPressAt(tester.getCenter(lyrics));
     await tester.pumpAndSettle();
-    expect(find.text('更换歌词').hitTestable(), findsOneWidget);
+    expect(find.text('歌词进度').hitTestable(), findsOneWidget);
+    expect(find.text('更换歌词'), findsNothing);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
 

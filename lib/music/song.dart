@@ -18,6 +18,24 @@ String resolveCoverUrl(String input, [int size = 240]) {
   return uri.toString();
 }
 
+/// 列表小图封面地址：将酷狗 480/240 尺寸封面降为 150 缩略图，复用发现/搜索页缓存并降低解码开销。
+String resolveThumbnailCoverUrl(String input, [int size = 150]) {
+  final url = resolveCoverUrl(input, size);
+  if (url.isEmpty) return '';
+  final uri = Uri.tryParse(url);
+  if (uri == null) return url;
+  final isKugouHost = uri.host.endsWith('.kugou.com') || uri.host.endsWith('.kgimg.com');
+  if (!isKugouHost) return url;
+  final path = uri.path;
+  if (path.contains('/stdmusic/480/')) {
+    return uri.replace(path: path.replaceFirst('/stdmusic/480/', '/stdmusic/$size/')).toString();
+  }
+  if (path.contains('/stdmusic/240/')) {
+    return uri.replace(path: path.replaceFirst('/stdmusic/240/', '/stdmusic/$size/')).toString();
+  }
+  return url;
+}
+
 /// 一首酷狗歌曲。
 ///
 /// 字段全部来自 `/v2/search/song` 的 `data.lists[]` 或歌单/排行榜接口的

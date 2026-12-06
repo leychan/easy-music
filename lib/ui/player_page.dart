@@ -61,6 +61,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   bool _mini = false;
   bool _desktopLyrics = false;
   StreamSubscription<Duration>? _desktopPosition;
+  Timer? _desktopNextLineTimer;
   late final StreamSubscription<String?> _metadataEvents;
   StreamSubscription<String?>? _notificationTracks;
   (String, int, int)? _metadataTrack;
@@ -194,7 +195,11 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _desktopSearch.dispose();
     _desktopSearchInput.dispose();
     unawaited(_desktopPosition?.cancel());
-    if (_desktopLyrics) player.tracks.removeListener(_updateDesktopLyrics);
+    _desktopNextLineTimer?.cancel();
+    if (_desktopLyrics) {
+      player.tracks.removeListener(_updateDesktopLyrics);
+      player.lyricOffsetListenable.removeListener(_updateDesktopLyrics);
+    }
     super.dispose();
   }
 
@@ -327,11 +332,15 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       setState(() => _desktopLyrics = visible);
       if (visible) {
         player.tracks.addListener(_updateDesktopLyrics);
+        player.lyricOffsetListenable.addListener(_updateDesktopLyrics);
         _desktopPosition = player.positionStream.listen((_) => _updateDesktopLyrics());
         _desktopLine = null;
         _updateDesktopLyrics();
       } else {
         player.tracks.removeListener(_updateDesktopLyrics);
+        player.lyricOffsetListenable.removeListener(_updateDesktopLyrics);
+        _desktopNextLineTimer?.cancel();
+        _desktopNextLineTimer = null;
         await _desktopPosition?.cancel();
         _desktopPosition = null;
       }
@@ -341,21 +350,45 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   }
 
   void _updateDesktopLyrics() {
+    _desktopNextLineTimer?.cancel();
+    _desktopNextLineTimer = null;
     final track = player.tracks.value.elementAtOrNull(player.index);
     final source = track?.lyrics;
     if (_desktopLyricsSource != source) {
       _desktopLyricsSource = source;
       _desktopLines = parseLyrics(source ?? '');
     }
-    final line = _desktopLines.elementAtOrNull(activeLyricIndex(_desktopLines, player.position));
+    final effective = effectiveLyricPosition(
+      player.position,
+      player.lyricOffsetFor(track?.id),
+    );
+    final activeIndex = activeLyricIndex(_desktopLines, effective);
+    final line = _desktopLines.elementAtOrNull(activeIndex);
     final text = [
       line?.text ?? track?.title ?? 'Easy Music',
       if (line?.translation case final translation? when translation.isNotEmpty)
         translation,
     ].join('\n');
-    if (text == _desktopLine) return;
-    _desktopLine = text;
-    unawaited(setDesktopLyricText(text).catchError((Object _) {}));
+    if (text != _desktopLine) {
+      _desktopLine = text;
+      unawaited(setDesktopLyricText(text).catchError((Object _) {}));
+    }
+    final state = player.playbackState.value;
+    final nextIndex = activeIndex + 1;
+    if (_desktopLyrics &&
+        state.playing &&
+        nextIndex >= 0 &&
+        nextIndex < _desktopLines.length) {
+      final remaining = _desktopLines[nextIndex].start - effective;
+      if (remaining > Duration.zero) {
+        final speed = state.speed.isFinite && state.speed > 0 ? state.speed : 1.0;
+        final waitMs = (remaining.inMicroseconds / speed / 1000).ceil().clamp(1, 1 << 30);
+        _desktopNextLineTimer = Timer(Duration(milliseconds: waitMs), () {
+          _desktopNextLineTimer = null;
+          if (mounted && _desktopLyrics) _updateDesktopLyrics();
+        });
+      }
+    }
   }
 
   @override

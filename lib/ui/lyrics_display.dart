@@ -15,13 +15,19 @@ class SyncedLyrics extends StatefulWidget {
     super.key,
     required this.player,
     required this.lines,
+    this.trackId,
+    this.offset = Duration.zero,
     this.textAlign = TextAlign.center,
     this.stage = false,
+    this.seekOnTap = false,
   });
   final Playback player;
   final List<LyricLine> lines;
+  final String? trackId;
+  final Duration offset;
   final TextAlign textAlign;
   final bool stage;
+  final bool seekOnTap;
 
   @override
   State<SyncedLyrics> createState() => _SyncedLyricsState();
@@ -29,13 +35,14 @@ class SyncedLyrics extends StatefulWidget {
 
 class _SyncedLyricsState extends State<SyncedLyrics>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
-  // 高刷屏上将逐字进度采样限制在 ~60fps 以内，避免 120Hz 下每 8.3ms 空跑。
-  static const _minTickInterval = Duration(milliseconds: 15);
+  // 12ms 阈值既把 120Hz 限制在 ~60fps，又避免 60Hz（16.67ms）轻微 VSync 抖动误丢帧。
+  static const _minTickInterval = Duration(milliseconds: 12);
   final _scroll = ScrollController(keepScrollOffset: false);
   final _viewportKey = GlobalKey();
   final _rowKeys = <int, GlobalKey>{};
   final _position = ValueNotifier(Duration.zero);
   late final Ticker _ticker = createTicker(_onTick);
+  Timer? _nextLineTimer;
   Duration? _lastTickElapsed;
   late StreamSubscription<Duration> _positions;
   late StreamSubscription<PlaybackUiState> _playbackStates;
@@ -51,6 +58,12 @@ class _SyncedLyricsState extends State<SyncedLyrics>
       ? CrossAxisAlignment.start
       : CrossAxisAlignment.center;
 
+  Duration get _lyricOffset =>
+      widget.offset + widget.player.lyricOffsetFor(widget.trackId);
+
+  Duration _effectivePosition(Duration playbackPosition) =>
+      effectiveLyricPosition(playbackPosition, _lyricOffset);
+
   @override
   void initState() {
     super.initState();
@@ -63,12 +76,24 @@ class _SyncedLyricsState extends State<SyncedLyrics>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final wasEnabled = _tickerEnabled;
     _tickerEnabled = TickerMode.valuesOf(context).enabled;
-    _updateTicker();
+    if (_tickerEnabled && !wasEnabled) {
+      // 队列浮层等遮挡关闭后立即补齐当前歌词位置，不等下一次 200ms 进度事件。
+      _updatePosition(widget.player.position);
+    } else {
+      _updateTicker();
+    }
   }
 
   @override
-  void didChangeAppLifecycleState(AppLifecycleState state) => _updateTicker();
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _updatePosition(widget.player.position);
+    } else {
+      _updateTicker();
+    }
+  }
 
   void _onTick(Duration elapsed) {
     if (_lastTickElapsed != null && elapsed - _lastTickElapsed! < _minTickInterval) {
@@ -78,23 +103,31 @@ class _SyncedLyricsState extends State<SyncedLyrics>
     _updatePosition(widget.player.position);
   }
 
+  void _onLyricOffsetChanged() => _updatePosition(widget.player.position);
+
   @override
   void didUpdateWidget(covariant SyncedLyrics oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.lines != widget.lines || oldWidget.player != widget.player) {
-      _rowKeys.clear();
-      _recenter(0);
-      _resetHighlight();
-    }
     if (oldWidget.player != widget.player) {
+      oldWidget.player.lyricOffsetListenable.removeListener(_onLyricOffsetChanged);
       unawaited(_positions.cancel());
       unawaited(_playbackStates.cancel());
       _listenToPlayer();
+    }
+    if (oldWidget.lines != widget.lines ||
+        oldWidget.player != widget.player ||
+        oldWidget.trackId != widget.trackId) {
+      _rowKeys.clear();
+      _recenter(0);
+      _resetHighlight();
+    } else if (oldWidget.offset != widget.offset) {
+      _updatePosition(widget.player.position);
     }
     _updateTicker();
   }
 
   void _listenToPlayer() {
+    widget.player.lyricOffsetListenable.addListener(_onLyricOffsetChanged);
     _positions = widget.player.positionStream.listen(_updatePosition);
     _playbackStates = widget.player.uiStateStream.listen((_) {
       _updatePosition(widget.player.position);
@@ -102,20 +135,21 @@ class _SyncedLyricsState extends State<SyncedLyrics>
   }
 
   void _resetHighlight() {
-    final position = widget.player.position;
-    _active = activeLyricIndex(widget.lines, position);
+    final effective = _effectivePosition(widget.player.position);
+    _active = activeLyricIndex(widget.lines, effective);
     _highlightEnd = _endOfActiveHighlight();
-    _updateHighlightPosition(position);
+    _updateHighlightPosition(effective);
   }
 
-  void _updatePosition(Duration position) {
-    final active = activeLyricIndex(widget.lines, position);
+  void _updatePosition(Duration playbackPosition) {
+    final effective = _effectivePosition(playbackPosition);
+    final active = activeLyricIndex(widget.lines, effective);
     if (active != _active) {
       _followLine(active);
       _highlightEnd = _endOfActiveHighlight();
     }
-    _updateHighlightPosition(position);
-    _updateTicker();
+    _updateHighlightPosition(effective);
+    _updateTicker(effective);
   }
 
   Duration? _endOfActiveHighlight() {
@@ -164,7 +198,7 @@ class _SyncedLyricsState extends State<SyncedLyrics>
       } else {
         unawaited(position.animateTo(
           target,
-          duration: const Duration(milliseconds: 360),
+          duration: const Duration(milliseconds: 260),
           curve: Curves.easeOutCubic,
         ));
       }
@@ -210,17 +244,20 @@ class _SyncedLyricsState extends State<SyncedLyrics>
   }
 
   // 仅在前台可见、未被覆盖且高亮仍在变化时逐帧绘制，切后台/息屏或唱完当前句即停表。
-  void _updateTicker() {
+  // 停表期间（如逐行 LRC 或逐字句间空隙）用单次精确定时器唤醒下一句，消除 200ms 切行滞后。
+  void _updateTicker([Duration? currentEffective]) {
     final state = widget.player.playbackState.value;
     final end = _highlightEnd;
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     final appActive = lifecycle == null || lifecycle == AppLifecycleState.resumed;
-    final shouldTick =
-        !_reduceMotion &&
+    final visiblePlaying =
         _tickerEnabled &&
         appActive &&
         state.playing &&
-        state.processingState == AudioProcessingState.ready &&
+        state.processingState == AudioProcessingState.ready;
+    final shouldTick =
+        !_reduceMotion &&
+        visiblePlaying &&
         end != null &&
         _position.value < end;
     if (shouldTick && !_ticker.isActive) {
@@ -231,11 +268,27 @@ class _SyncedLyricsState extends State<SyncedLyrics>
       _ticker.stop();
       _lastTickElapsed = null;
     }
+    _nextLineTimer?.cancel();
+    _nextLineTimer = null;
+    if (!visiblePlaying || _ticker.isActive) return;
+    final nextIndex = _active + 1;
+    if (nextIndex < 0 || nextIndex >= widget.lines.length) return;
+    final effective = currentEffective ?? _effectivePosition(widget.player.position);
+    final remaining = widget.lines[nextIndex].start - effective;
+    if (remaining <= Duration.zero) return;
+    final speed = state.speed.isFinite && state.speed > 0 ? state.speed : 1.0;
+    final waitMs = (remaining.inMicroseconds / speed / 1000).ceil().clamp(1, 1 << 30);
+    _nextLineTimer = Timer(Duration(milliseconds: waitMs), () {
+      _nextLineTimer = null;
+      if (mounted) _updatePosition(widget.player.position);
+    });
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    widget.player.lyricOffsetListenable.removeListener(_onLyricOffsetChanged);
+    _nextLineTimer?.cancel();
     unawaited(_positions.cancel());
     unawaited(_playbackStates.cancel());
     _ticker.dispose();
@@ -350,12 +403,26 @@ class _SyncedLyricsState extends State<SyncedLyrics>
         ],
       ),
     );
-    if (!stage) return label;
+    final rowContent = widget.seekOnTap
+        ? GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {
+              final target = playbackPositionForLyricTime(
+                line.start,
+                _lyricOffset,
+                maxDuration: widget.player.mediaItem.value?.duration,
+              );
+              unawaited(widget.player.seek(target));
+            },
+            child: label,
+          )
+        : label;
+    if (!stage) return rowContent;
     final key = _rowKeys.putIfAbsent(index, GlobalKey.new);
     return SizedBox(
       key: key,
       width: double.infinity,
-      child: _LyricEdgeFade(child: RepaintBoundary(child: label)),
+      child: _LyricEdgeFade(child: RepaintBoundary(child: rowContent)),
     );
   }
 }

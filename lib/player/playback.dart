@@ -104,6 +104,11 @@ class Playback extends BaseAudioHandler {
   static const _backgroundProgressSaveInterval = Duration(seconds: 45);
   static const _minPeriodicSaveDelta = Duration(seconds: 5);
   static const _positionSyncTolerance = Duration(milliseconds: 800);
+  /// 歌词进度单次微调步长（0.5 秒）与安全上下限（±30 秒）。
+  static const lyricOffsetStep = Duration(milliseconds: 500);
+  static const maxLyricOffset = Duration(seconds: 30);
+  final _lyricOffsets = <String, Duration>{};
+  final _lyricOffsetChanges = ValueNotifier<int>(0);
   MediaItem? _publishedItem;
   bool _hasPublishedState = false;
   String? _publishedTrackId;
@@ -175,7 +180,47 @@ class Playback extends BaseAudioHandler {
   double get _engineVolume => stemMixer?.active == true ? stemMixer!.masterVolume : _player.volume;
   Duration? get _duration => _mixPlayback?.duration ??
       (_pendingOriginalIndex == null ? _player.duration : null);
-  Duration get position => _mixPlayback?.position ?? _originalPosition;
+  Duration get position =>
+      _mixPlayback?.currentPosition(speed: _player.speed) ?? _originalPosition;
+  ValueListenable<int> get lyricOffsetListenable => _lyricOffsetChanges;
+
+  /// 读取指定歌曲的歌词时间偏移（正值表示提前，负值表示延后），按歌曲 ID 隔离并缓存。
+  Duration lyricOffsetFor(String? trackId) {
+    if (trackId == null || trackId.isEmpty) return Duration.zero;
+    return _lyricOffsets.putIfAbsent(trackId, () {
+      final stored = _store.readLyricOffset(trackId);
+      return _clampLyricOffset(stored);
+    });
+  }
+
+  /// 设置并持久化单首歌曲的歌词时间偏移，立即通知歌词视图与桌面歌词刷新。
+  Duration setLyricOffset(String trackId, Duration offset) {
+    if (trackId.isEmpty) return Duration.zero;
+    final clamped = _clampLyricOffset(offset);
+    if (clamped == lyricOffsetFor(trackId)) return clamped;
+    _lyricOffsets[trackId] = clamped;
+    try {
+      _store.saveLyricOffset(trackId, clamped);
+    } on Exception catch (error) {
+      debugPrint('Cannot save lyric offset: ${error.runtimeType}');
+      message.value = '无法保存歌词进度偏移。';
+    }
+    _lyricOffsetChanges.value++;
+    return clamped;
+  }
+
+  /// 在当前偏移基础上累加微调（正值提前歌词，负值延后歌词）。
+  Duration adjustLyricOffset(String trackId, Duration delta) =>
+      setLyricOffset(trackId, lyricOffsetFor(trackId) + delta);
+
+  /// 将单首歌曲的歌词偏移归零并清理持久化记录。
+  void resetLyricOffset(String trackId) => setLyricOffset(trackId, Duration.zero);
+
+  static Duration _clampLyricOffset(Duration offset) {
+    if (offset > maxLyricOffset) return maxLyricOffset;
+    if (offset < -maxLyricOffset) return -maxLyricOffset;
+    return offset;
+  }
   late final Stream<Duration> positionStream = Stream<Duration>.multi((listener) {
     // 暂停时新打开的播放页也能立即拿到当前位置。
     listener.add(position);

@@ -15,7 +15,7 @@ class StemPreparation {
 }
 
 class StemPlayback {
-  StemPlayback(Map<Object?, Object?> values)
+  StemPlayback(Map<Object?, Object?> values, {DateTime? updatedAt})
     : state = switch (values['state']) {
         2 => audio.ProcessingState.buffering,
         3 => audio.ProcessingState.ready,
@@ -28,12 +28,14 @@ class StemPlayback {
       buffered = Duration(milliseconds: values['buffered'] as int),
       outputLatency = Duration(
         milliseconds: (values['outputLatencyMs'] as num?)?.toInt() ?? 0,
-      );
+      ),
+      updatedAt = updatedAt ?? DateTime.now();
 
   StemPlayback.positionUpdate(
     StemPlayback previous,
-    Map<Object?, Object?> values,
-  ) : state = values.containsKey('state')
+    Map<Object?, Object?> values, {
+    DateTime? updatedAt,
+  }) : state = values.containsKey('state')
           ? switch (values['state']) {
               2 => audio.ProcessingState.buffering,
               3 => audio.ProcessingState.ready,
@@ -55,7 +57,8 @@ class StemPlayback {
           ? Duration(
               milliseconds: (values['outputLatencyMs'] as num?)?.toInt() ?? 0,
             )
-          : previous.outputLatency;
+          : previous.outputLatency,
+      updatedAt = updatedAt ?? DateTime.now();
 
   final audio.ProcessingState state;
   final bool playing;
@@ -63,6 +66,18 @@ class StemPlayback {
   final Duration duration;
   final Duration buffered;
   final Duration outputLatency;
+  final DateTime updatedAt;
+
+  /// 在两次 180ms 原生进度推流之间按倍速实时外推播放位置，消除分轨模式下的歌词滞后与跳帧。
+  Duration currentPosition({double speed = 1.0, DateTime? now}) {
+    if (!playing || state != audio.ProcessingState.ready) return position;
+    final elapsed = (now ?? DateTime.now()).difference(updatedAt);
+    if (elapsed <= Duration.zero) return position;
+    final rate = speed.isFinite && speed > 0 ? speed : 1.0;
+    final estimated = position + elapsed * rate;
+    if (duration > Duration.zero && estimated > duration) return duration;
+    return estimated;
+  }
 }
 
 typedef KaraokeInput = ({

@@ -79,6 +79,33 @@ int activeLyricIndex(List<LyricLine> lyrics, Duration position) {
   return low - 1;
 }
 
+/// 将播放进度与用户微调偏移合成用于匹配歌词的有效时间。
+/// 正偏移（提前）会让歌词更早出现，负偏移（延后）会让歌词更晚出现。
+Duration effectiveLyricPosition(Duration playbackPosition, Duration offset) =>
+    playbackPosition + offset;
+
+/// 点击歌词跳转播放进度时反向折算偏移，保证点哪句就精准唱哪句。
+Duration playbackPositionForLyricTime(
+  Duration lineTime,
+  Duration offset, {
+  Duration? maxDuration,
+}) {
+  var target = lineTime - offset;
+  if (target < Duration.zero) target = Duration.zero;
+  if (maxDuration != null && maxDuration > Duration.zero && target > maxDuration) {
+    target = maxDuration;
+  }
+  return target;
+}
+
+/// 用无歧义的中文文案展示当前歌词偏移值（例如 `0.0s`、`提前 0.5s`、`延后 1.0s`）。
+String formatLyricOffset(Duration offset) {
+  final ms = offset.inMilliseconds;
+  if (ms == 0) return '0.0s';
+  final seconds = (ms.abs() / 1000).toStringAsFixed(1);
+  return ms > 0 ? '提前 ${seconds}s' : '延后 ${seconds}s';
+}
+
 final _krcLine = RegExp(r'^\[(\d+),\d+\](.*)$');
 final _krcWord = RegExp(r'<(\d+),(\d+),\d+>(.*?)(?=<\d+,\d+,\d+>|$)');
 final _yrcWord = RegExp(r'\((\d+),(\d+),\d+\)(.*?)(?=\(\d+,\d+,\d+\)|$)');
@@ -111,7 +138,9 @@ List<LyricLine> parseLyrics(String input) {
   final rows = const LineSplitter().convert(input.replaceFirst('\uFEFF', ''));
   final timed = rows.map(_krcLine.firstMatch).whereType<RegExpMatch>().toList();
   if (timed.isEmpty) return parseLrc(input);
-  final offsets = rows.map(_offset.firstMatch).whereType<RegExpMatch>();
+  final offsets = rows
+      .map((row) => _offset.firstMatch(row.trim()))
+      .whereType<RegExpMatch>();
   final offset = int.tryParse(offsets.lastOrNull?[1] ?? '') ?? 0;
   final translations = _translations(input);
   final result = <LyricLine>[];
