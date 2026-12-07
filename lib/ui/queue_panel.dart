@@ -38,6 +38,32 @@ class _PlaybackQueueSheet extends StatefulWidget {
 
 class _PlaybackQueueSheetState extends State<_PlaybackQueueSheet> {
   bool _selecting = false;
+  Animation<double>? _routeAnimation;
+  bool _opening = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final next = ModalRoute.of(context)?.animation;
+    if (next == _routeAnimation) return;
+    _routeAnimation?.removeStatusListener(_onRouteAnimationStatus);
+    _routeAnimation = next;
+    _opening = next != null && next.status == AnimationStatus.forward && !next.isCompleted;
+    next?.addStatusListener(_onRouteAnimationStatus);
+  }
+
+  void _onRouteAnimationStatus(AnimationStatus status) {
+    final opening = status == AnimationStatus.forward;
+    if (opening != _opening && mounted) {
+      setState(() => _opening = opening);
+    }
+  }
+
+  @override
+  void dispose() {
+    _routeAnimation?.removeStatusListener(_onRouteAnimationStatus);
+    super.dispose();
+  }
 
   Future<void> _select(BuildContext context, Track track) async {
     if (_selecting) return;
@@ -81,6 +107,9 @@ class _PlaybackQueueSheetState extends State<_PlaybackQueueSheet> {
           child: PlaybackQueuePanel(
             player: widget.player,
             sheet: true,
+            // 弹层上滑入场动画期间暂不预构建屏外缓冲行，避免首帧集中排版与批量封面纹理上传卡顿；
+            // 入场完成后立即恢复 250px 缓冲，保证后续高速甩屏零白屏。
+            deferScrollCache: _opening,
             onSelect: _select,
             onRemove: _remove,
           ),
@@ -100,6 +129,7 @@ class PlaybackQueuePanel extends StatefulWidget {
     this.locateRequest = 0,
     this.onAddAudio,
     this.sheet = false,
+    this.deferScrollCache = false,
   });
 
   final Playback player;
@@ -108,6 +138,7 @@ class PlaybackQueuePanel extends StatefulWidget {
   final Future<void> Function(Track) onRemove;
   final VoidCallback? onAddAudio;
   final bool sheet;
+  final bool deferScrollCache;
 
   @override
   State<PlaybackQueuePanel> createState() => _PlaybackQueuePanelState();
@@ -280,7 +311,9 @@ class _PlaybackQueuePanelState extends State<PlaybackQueuePanel> {
                         scrollController: scroll,
                         padding: listPadding,
                         itemExtent: rowExtent,
-                        scrollCacheExtent: const ScrollCacheExtent.pixels(250),
+                        scrollCacheExtent: widget.deferScrollCache
+                            ? const ScrollCacheExtent.pixels(0)
+                            : const ScrollCacheExtent.pixels(250),
                         tracks: tracks,
                         currentIndex: current,
                         onSelect: (track) => widget.onSelect(context, track),
@@ -734,6 +767,9 @@ class _QueueTrackTile extends StatelessWidget {
         selected ? style.selectedSubtitleStyle : style.subtitleStyle;
     final actionColor = selected ? style.selectedActionColor : style.actionColor;
     final coverUrl = resolveThumbnailCoverUrl(track.artUri?.toString() ?? '');
+    final artistText = track.artist.isEmpty
+        ? (track.isLocal ? '本地文件' : track.source.host)
+        : track.artist;
     final dragIcon = SizedBox.square(
       dimension: 40,
       child: Icon(Icons.drag_handle_rounded, color: actionColor),
@@ -741,10 +777,30 @@ class _QueueTrackTile extends StatelessWidget {
     final dragHandle = Listener(
       behavior: HitTestBehavior.opaque,
       onPointerDown: onDragPointerDown,
-      // 触摸端直接用无状态 Semantics，避开 RawTooltip 的 Stateful/OverlayPortal/TickerProvider 开销。
+      // 触摸端不单独生成 SemanticsNode，与整行语义合并，减少系统开启无障碍服务时每帧序列化开销。
       child: style.desktop
           ? Tooltip(message: '拖动排序', child: dragIcon)
-          : Semantics(label: '拖动排序', child: dragIcon),
+          : ExcludeSemantics(child: dragIcon),
+    );
+    final textColumn = Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          track.title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: titleStyle,
+        ),
+        const SizedBox(height: 2),
+        Text(
+          artistText,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: subtitleStyle,
+        ),
+      ],
     );
     final content = Padding(
       padding: _PlaybackQueuePanelState._tilePadding,
@@ -764,28 +820,7 @@ class _QueueTrackTile extends StatelessWidget {
           ),
           const SizedBox(width: 12),
           Expanded(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  track.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: titleStyle,
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  track.artist.isEmpty
-                      ? (track.isLocal ? '本地文件' : track.source.host)
-                      : track.artist,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: subtitleStyle,
-                ),
-              ],
-            ),
+            child: style.desktop ? textColumn : ExcludeSemantics(child: textColumn),
           ),
           const SizedBox(width: 4),
           CompactIconButton(
@@ -794,14 +829,17 @@ class _QueueTrackTile extends StatelessWidget {
             icon: const Icon(Icons.close_rounded),
             onPressed: onRemove,
             omitTouchTooltip: true,
+            desktop: style.desktop,
           ),
           if (canReorder) dragHandle,
         ],
       ),
     );
-    // 触摸端用轻量 GestureDetector 取代 InkWell，省去每行 FocusNode、MouseRegion、Actions 与水波纹状态。
+    // 触摸端用轻量 GestureDetector 取代 InkWell，并把歌名/歌手收敛到单节点 Semantics，
+    // 在设备开启无障碍服务（如 GKD/TalkBack）时显著降低 120Hz 滚动的 flushSemantics 耗时。
     final row = Semantics(
       selected: selected,
+      label: style.desktop ? null : '${track.title}\n$artistText',
       child: style.desktop
           ? InkWell(
               borderRadius: _PlaybackQueuePanelState._radius,

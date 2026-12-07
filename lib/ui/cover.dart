@@ -43,6 +43,8 @@ class Cover extends StatelessWidget {
   final Color? placeholderIconColor;
   final bool _isThumbnail;
 
+  static const _defaultRadius = BorderRadius.all(Radius.circular(8));
+
   Widget _placeholder(BuildContext context) {
     final colors = placeholderColor == null || placeholderIconColor == null
         ? Theme.of(context).colorScheme
@@ -67,7 +69,7 @@ class Cover extends StatelessWidget {
         : null;
     // 保持 ClipRRect 稳定包裹在封面外层，避免每张图解码完成瞬间动态切换渲染层结构造成抖动。
     return ClipRRect(
-      borderRadius: BorderRadius.circular(radius),
+      borderRadius: radius == 8 ? _defaultRadius : BorderRadius.circular(radius),
       child: SizedBox(
         width: size,
         height: size,

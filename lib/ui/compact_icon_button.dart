@@ -16,6 +16,7 @@ class CompactIconButton extends StatelessWidget {
     this.color,
     this.selected = false,
     this.omitTouchTooltip = false,
+    this.desktop,
   });
 
   final String tooltip;
@@ -28,19 +29,22 @@ class CompactIconButton extends StatelessWidget {
   /// 为 true 时触摸端直接用无状态 [Semantics]，跳过 [RawTooltip] 的
   /// SingleTickerProviderStateMixin 与 OverlayPortal 开销（适合 200+ 行高频滚动列表）。
   final bool omitTouchTooltip;
+  /// 列表外层已提前判定桌面/触摸平台时直接传入，配合 [color] 可完全跳过每行 Theme.of 查询。
+  final bool? desktop;
 
   static Widget _emptyTooltip(BuildContext _, Animation<double> _) =>
       const SizedBox.shrink();
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
     final enabled = onPressed != null;
-    final desktop = theme.platform == TargetPlatform.linux;
+    final needsTheme = desktop == null || (enabled ? color == null : true);
+    final theme = needsTheme ? Theme.of(context) : null;
+    final colors = theme?.colorScheme;
+    final isDesktop = desktop ?? (theme!.platform == TargetPlatform.linux);
     final foreground = enabled
-        ? (color ?? colors.onSurfaceVariant)
-        : colors.onSurface.withValues(alpha: 0.38);
+        ? (color ?? colors!.onSurfaceVariant)
+        : colors!.onSurface.withValues(alpha: 0.38);
     final iconContent = Center(
       child: icon is Icon && (icon as Icon).color == null && (icon as Icon).size == null
           ? Icon((icon as Icon).icon, size: iconSize, color: foreground)
@@ -49,7 +53,7 @@ class CompactIconButton extends StatelessWidget {
               child: icon,
             ),
     );
-    if (desktop) {
+    if (isDesktop) {
       return Tooltip(
         message: tooltip,
         child: Semantics(
@@ -74,12 +78,12 @@ class CompactIconButton extends StatelessWidget {
       child: SizedBox.square(dimension: size, child: iconContent),
     );
     if (omitTouchTooltip) {
+      // 仅输出单个 label，避免同时写入 label 与 tooltip 造成无障碍服务开启时双倍 UTF-8 序列化。
       return Semantics(
         button: true,
         enabled: enabled,
         selected: selected ? true : null,
         label: tooltip,
-        tooltip: tooltip,
         child: touchTarget,
       );
     }

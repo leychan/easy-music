@@ -420,13 +420,16 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                               )
                             else
                               Expanded(
-                                // 打开播放队列浮层时局部暂停底层舞台的逐字歌词和封面动画，
-                                // 避免后台重绘与队列滑动抢占主线程，且不触发整页重建。
+                                // 打开播放队列浮层时局部暂停底层舞台的逐字歌词动画并屏蔽底层语义节点，
+                                // 避免后台重绘和无障碍树遍历与队列 120Hz 滑动抢占主线程，且不触发整页重建。
                                 child: ValueListenableBuilder<bool>(
                                   valueListenable: _queueSheetOpen,
-                                  builder: (context, sheetOpen, child) => TickerMode(
-                                    enabled: !sheetOpen && TickerMode.valuesOf(context).enabled,
-                                    child: child!,
+                                  builder: (context, sheetOpen, child) => ExcludeSemantics(
+                                    excluding: sheetOpen,
+                                    child: TickerMode(
+                                      enabled: !sheetOpen && TickerMode.valuesOf(context).enabled,
+                                      child: child!,
+                                    ),
                                   ),
                                   child: _NowPlaying(
                                     track: track,
@@ -1182,26 +1185,28 @@ class StageBackdropState extends State<StageBackdrop> {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: light
-                      ? const [
-                          Color(0xFFF0D7C8),
-                          Color(0xFFF6E8DB),
-                          Appearance.daySurface,
-                        ]
-                      : const [
-                          Color(0xFF68404F),
-                          Color(0xFF352340),
-                          Color(0xFF14141E),
-                        ],
+            // 命中不透明预烘焙封面纹理时跳过被完全遮挡的底层渐变，减少每帧全屏像素过绘。
+            if (bakedImage == null)
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: light
+                        ? const [
+                            Color(0xFFF0D7C8),
+                            Color(0xFFF6E8DB),
+                            Appearance.daySurface,
+                          ]
+                        : const [
+                            Color(0xFF68404F),
+                            Color(0xFF352340),
+                            Color(0xFF14141E),
+                          ],
+                  ),
                 ),
-              ),
-            ),
-            if (bakedImage != null)
+              )
+            else
               RawImage(
                 image: bakedImage,
                 fit: BoxFit.cover,

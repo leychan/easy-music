@@ -134,7 +134,11 @@ class MainActivity : AudioServiceActivity() {
         AudioService.showPlaybackNotification()
     }
 
-    /** 在不改变屏幕分辨率的前提下请求当前屏幕支持的最高刷新率（如 120Hz），避免高刷设备被系统回落锁在 60Hz。 */
+    /**
+     * 在不改变屏幕分辨率且不跨刷新率模式组的前提下请求当前组的最高刷新率（如 120Hz），
+     * 避免高刷设备被系统回落锁在 60Hz，同时防止在支持 120Hz/144Hz 分组切换的机型上
+     * 跨组请求 144Hz 与系统当前 120Hz 模式组冲突。
+     */
     private fun preferHighRefreshRate() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         runCatching {
@@ -145,16 +149,30 @@ class MainActivity : AudioServiceActivity() {
                 windowManager.defaultDisplay
             } ?: return
             val currentMode = activeDisplay.mode
-            val bestMode = activeDisplay.supportedModes
-                .filter {
-                    it.physicalWidth == currentMode.physicalWidth &&
-                        it.physicalHeight == currentMode.physicalHeight
+            val sameResolutionModes = activeDisplay.supportedModes.filter {
+                it.physicalWidth == currentMode.physicalWidth &&
+                    it.physicalHeight == currentMode.physicalHeight
+            }
+            val candidateModes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                // Android 12+ 通过 alternativeRefreshRates 识别与当前模式同组、可无缝切换的刷新率，
+                // 避免在 allowGroupSwitching=false 时强行跨组投票（例如 120/60 组内请求 144/90 组）。
+                val seamlessRates = buildList {
+                    add(currentMode.refreshRate)
+                    currentMode.alternativeRefreshRates.forEach { add(it) }
                 }
-                .maxByOrNull { it.refreshRate }
-                ?: return
+                sameResolutionModes.filter { mode ->
+                    seamlessRates.any { rate -> kotlin.math.abs(mode.refreshRate - rate) < 0.5f }
+                }.ifEmpty { sameResolutionModes }
+            } else {
+                sameResolutionModes
+            }
+            val bestMode = candidateModes.maxByOrNull { it.refreshRate } ?: return
             val params = window.attributes
-            if (params.preferredDisplayModeId != bestMode.modeId) {
+            if (params.preferredDisplayModeId != bestMode.modeId ||
+                params.preferredRefreshRate != bestMode.refreshRate
+            ) {
                 params.preferredDisplayModeId = bestMode.modeId
+                params.preferredRefreshRate = bestMode.refreshRate
                 window.attributes = params
             }
         }

@@ -425,26 +425,59 @@ class _SyncedLyricsState extends State<SyncedLyrics>
     return SizedBox(
       key: key,
       width: double.infinity,
-      child: _LyricEdgeFade(child: RepaintBoundary(child: rowContent)),
+      child: _LyricEdgeFade(
+        enabled: _tickerEnabled,
+        child: RepaintBoundary(child: rowContent),
+      ),
     );
   }
 }
 
 class _LyricEdgeFade extends SingleChildRenderObjectWidget {
-  const _LyricEdgeFade({required super.child});
+  const _LyricEdgeFade({required this.enabled, required super.child});
+
+  final bool enabled;
 
   @override
-  RenderObject createRenderObject(BuildContext context) => _RenderLyricEdgeFade();
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderLyricEdgeFade(enabled);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderLyricEdgeFade renderObject,
+  ) {
+    renderObject.enabled = enabled;
+  }
 }
 
 class _RenderLyricEdgeFade extends RenderProxyBox {
+  _RenderLyricEdgeFade(this._enabled);
+
+  bool _enabled;
+
+  bool get enabled => _enabled;
+
+  set enabled(bool value) {
+    if (_enabled == value) return;
+    _enabled = value;
+    markNeedsCompositingBitsUpdate();
+    markNeedsPaint();
+  }
+
   @override
-  bool get alwaysNeedsCompositing => child != null;
+  bool get alwaysNeedsCompositing => _enabled && child != null;
 
   @override
   void paint(PaintingContext context, Offset offset) {
     final RenderObject? viewport = RenderAbstractViewport.maybeOf(this);
-    if (child == null || viewport is! RenderBox || !viewport.hasSize || viewport.size.isEmpty) {
+    // 队列浮层等遮挡暂停底层 Ticker 时，同步停用边缘 ShaderMaskLayer 离屏 saveLayer，
+    // 避免 Impeller 在前景高频滑动期间仍每帧为底层歌词分配离屏 RenderPass。
+    if (!_enabled ||
+        child == null ||
+        viewport is! RenderBox ||
+        !viewport.hasSize ||
+        viewport.size.isEmpty) {
       layer = null;
       super.paint(context, offset);
       return;

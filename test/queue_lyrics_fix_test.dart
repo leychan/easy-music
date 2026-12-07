@@ -19,6 +19,7 @@ import 'package:easy_music/ui/lyrics_display.dart';
 import 'package:easy_music/ui/now_playing.dart';
 import 'package:easy_music/ui/queue_panel.dart';
 import 'package:easy_music/ui/song_tile.dart';
+import 'package:flutter/rendering.dart' show ShaderMaskLayer;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:sqlite3/sqlite3.dart';
@@ -211,6 +212,92 @@ void main() {
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.byType(PlaybackQueuePanel), findsNothing);
       expect(tester.binding.transientCallbackCount, 1);
+    });
+
+    testWidgets('打开队列浮层期间停用底层歌词 ShaderMaskLayer、延迟屏外预加载并收敛触摸行语义', (tester) async {
+      final semantics = tester.ensureSemantics();
+      try {
+      tester.view
+        ..physicalSize = const Size(390, 844)
+        ..devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(() => tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed));
+
+      final store = SessionStore(':memory:');
+      final player = _ControlledPlayback(store);
+      final account = Account();
+      final library = MusicLibrary(account, store: store);
+      addTearDown(library.dispose);
+      addTearDown(account.dispose);
+      addTearDown(player.positions.close);
+      addTearDown(store.close);
+
+      final multiLineLyrics = [
+        for (var i = 0; i < 16; i++) '[00:${(i * 3).toString().padLeft(2, '0')}.00]测试边缘渐隐歌词第 $i 行',
+      ].join('\n');
+      player.tracks.value = [
+        for (var i = 0; i < 60; i++)
+          Track(
+            id: 'opt-$i',
+            title: '优化验证曲目 $i',
+            artist: '优化歌手 $i',
+            source: Uri.parse('https://example.org/opt/$i.mp3'),
+            lyrics: i == 20 ? multiLineLyrics : null,
+          ),
+      ];
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpWidget(MaterialApp(
+        theme: ThemeData(platform: TargetPlatform.android),
+        home: NowPlayingPage(player: player, library: library),
+      ));
+      player.playbackState.add(PlaybackState(
+        playing: false,
+        processingState: AudioProcessingState.ready,
+        queueIndex: 20,
+      ));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+
+      // 常态播放页存在靠近边缘的歌词行，应正常挂载 ShaderMaskLayer 渐隐。
+      expect(tester.layers.whereType<ShaderMaskLayer>(), isNotEmpty);
+
+      // 点击打开队列浮层：入场动画第一帧应延迟屏外缓冲（0px），避免首帧集中排版与纹理上传。
+      await tester.tap(find.byTooltip('播放队列'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      final listFinder = find.descendant(
+        of: find.byType(PlaybackQueuePanel),
+        matching: find.byType(QueueReorderableList),
+      );
+      expect(
+        tester.widget<QueueReorderableList>(listFinder).scrollCacheExtent,
+        const ScrollCacheExtent.pixels(0),
+      );
+
+      // 动画落稳后恢复 250px 缓冲，且底层歌词 ShaderMaskLayer 已停用（0 个离屏 saveLayer）。
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<QueueReorderableList>(listFinder).scrollCacheExtent,
+        const ScrollCacheExtent.pixels(250),
+      );
+      expect(tester.layers.whereType<ShaderMaskLayer>(), isEmpty);
+
+      // 触摸端队列移除按钮已显式传入 desktop=false 跳过每行 Theme.of，且无障碍移除语义正常可用。
+      final removeButton = tester.widget<CompactIconButton>(
+        find.descendant(of: listFinder, matching: find.byType(CompactIconButton)).first,
+      );
+      expect(removeButton.desktop, isFalse);
+      expect(find.bySemanticsLabel('从队列移除'), findsWidgets);
+
+      // 关闭浮层后底层歌词 ShaderMaskLayer 自动恢复。
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(tester.layers.whereType<ShaderMaskLayer>(), isNotEmpty);
+      } finally {
+        semantics.dispose();
+      }
     });
 
     testWidgets('250 首长队列打开并拖拽手柄排序正常生效，浮层打开期间底层进度条暂停重绘', (tester) async {
@@ -422,6 +509,11 @@ void main() {
       );
       expect(backdropRaw.image?.width, 96);
       expect(backdropRaw.image?.height, 96);
+      // 命中不透明预烘焙封面后，StageBackdrop 跳过底层被遮挡的兜底渐变，只保留顶部可读性遮罩。
+      expect(
+        find.descendant(of: find.byType(StageBackdrop), matching: find.byType(DecoratedBox)),
+        findsOneWidget,
+      );
       expect(
         find.descendant(of: find.byType(NowPlayingArtwork), matching: find.byType(RawImage)),
         findsOneWidget,
