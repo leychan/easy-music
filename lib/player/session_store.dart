@@ -32,6 +32,35 @@ class ListeningCount {
   final int count;
 }
 
+/// 描述播放队列已确认落盘前态基础上的单步结构增量，供持久化事务按需走局部更新。
+sealed class QueueMutation {
+  const QueueMutation();
+}
+
+class QueueMoveMutation extends QueueMutation {
+  const QueueMoveMutation({
+    required this.from,
+    required this.to,
+    required this.trackId,
+    required this.destinationTrackId,
+  });
+
+  final int from;
+  final int to;
+  final String trackId;
+  final String destinationTrackId;
+}
+
+class QueueRemoveMutation extends QueueMutation {
+  const QueueRemoveMutation({
+    required this.slot,
+    required this.trackId,
+  });
+
+  final int slot;
+  final String trackId;
+}
+
 class SessionStore {
   SessionStore(String path) : _path = path, _database = sqlite3.open(path) {
     try {
@@ -142,10 +171,18 @@ class SessionStore {
   final Database _database;
   final String _path;
   int? _positionRevision;
+  /// 最近一次本连接确认磁盘队列与内存一致时的 `playback.revision`；外部推进 revision 后立即失效。
+  int? _trustedQueueRevision;
   _PeriodicPositionWriter? _periodicWriter;
   int _periodicWriterStartCount = 0;
   bool _closed = false;
   static const _historyLimit = 100;
+
+  /// 队列槽位逐行平移超过此行数时，单事务直接退回全量写入；按真文件实测 5000 行内增量均优于整写。
+  static const incrementalShiftThreshold = 5000;
+
+  /// 真实磁盘数据库路径；内存库返回 `null`，供后台只读隔离连接判定。
+  String? get databasePath => (_path == ':memory:' || _path.isEmpty) ? null : _path;
 
   @visibleForTesting
   int get periodicWriterStartCount => _periodicWriterStartCount;
@@ -154,11 +191,121 @@ class SessionStore {
       _database.select('SELECT value FROM app_preferences WHERE name = ?', [name])
           .firstOrNull?['value'] as String?;
 
+  /// 仅当偏好值为 JSON 数组且字符数不超 [maxLength]、元素数不超 [maxItems] 时才返回正文；
+  /// 超限时只返回字符长度，避免首屏同步把大块或旧缓存传到 Dart 侧解码。
+  ({String? value, int? length}) readBoundedJsonArrayPreference(
+    String name, {
+    required int maxLength,
+    required int maxItems,
+  }) {
+    final row = _database.select(
+      "SELECT CASE WHEN LENGTH(value) <= ? AND json_valid(value) "
+      "AND json_type(value) = 'array' AND json_array_length(value) <= ? "
+      "THEN value ELSE NULL END AS value, LENGTH(value) AS len "
+      'FROM app_preferences WHERE name = ?',
+      [maxLength, maxItems, name],
+    ).firstOrNull;
+    if (row == null) return (value: null, length: null);
+    return (value: row['value'] as String?, length: row['len'] as int?);
+  }
+
+  /// 仅查询偏好键是否存在及其字符长度，不向 Dart 侧传输大块正文。
+  int? readPreferenceLength(String name) => _database
+      .select('SELECT LENGTH(value) AS len FROM app_preferences WHERE name = ?', [name])
+      .firstOrNull?['len'] as int?;
+
   void savePreference(String name, String value) => _database.execute(
     'INSERT INTO app_preferences (name, value) VALUES (?, ?) '
     'ON CONFLICT(name) DO UPDATE SET value = excluded.value',
     [name, value],
   );
+
+  /// 一次查询指定前缀下的全部偏好键值，供分块缓存按账号隔离读取。
+  Map<String, String> readPreferencesByPrefix(String prefix) {
+    final rows = _database.select(
+      'SELECT name, value FROM app_preferences WHERE name >= ? AND name < ?',
+      [prefix, '$prefix\u{10FFFF}'],
+    );
+    return {
+      for (final row in rows) row['name'] as String: row['value'] as String,
+    };
+  }
+
+  /// 在单个 `BEGIN IMMEDIATE` 事务内原子写入与清理偏好项，避免分块缓存出现半写入或跨连接写竞争。
+  void savePreferencesBatch(
+    Map<String, String> values, {
+    Iterable<String> delete = const [],
+    String? deletePrefix,
+  }) {
+    _database.execute('BEGIN IMMEDIATE');
+    try {
+      _applyPreferencesBatch(values, delete: delete, deletePrefix: deletePrefix);
+      _database.execute('COMMIT');
+    } catch (_) {
+      _database.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  /// 在单个 `BEGIN IMMEDIATE` 事务内原子校验预期键值并执行写入/清理。
+  ///
+  /// 任一被校验键的数据库当前值与 [expected] 不符时立即回滚并返回 `false`，
+  /// 保证跨连接/双实例场景下旧快照不会覆盖新数据或写出缺块元数据。
+  bool savePreferencesBatchIfMatch(
+    Map<String, String> values, {
+    required Map<String, String?> expected,
+    Iterable<String> delete = const [],
+    String? deletePrefix,
+  }) {
+    _database.execute('BEGIN IMMEDIATE');
+    try {
+      for (final entry in expected.entries) {
+        final actual = _database.select(
+          'SELECT value FROM app_preferences WHERE name = ?',
+          [entry.key],
+        ).firstOrNull?['value'] as String?;
+        if (actual != entry.value) {
+          _database.execute('ROLLBACK');
+          return false;
+        }
+      }
+      _applyPreferencesBatch(values, delete: delete, deletePrefix: deletePrefix);
+      _database.execute('COMMIT');
+      return true;
+    } catch (_) {
+      _database.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  void _applyPreferencesBatch(
+    Map<String, String> values, {
+    Iterable<String> delete = const [],
+    String? deletePrefix,
+  }) {
+    for (final name in delete) {
+      _database.execute('DELETE FROM app_preferences WHERE name = ?', [name]);
+    }
+    if (deletePrefix != null) {
+      _database.execute(
+        'DELETE FROM app_preferences WHERE name >= ? AND name < ?',
+        [deletePrefix, '$deletePrefix\u{10FFFF}'],
+      );
+    }
+    if (values.isNotEmpty) {
+      final statement = _database.prepare(
+        'INSERT INTO app_preferences (name, value) VALUES (?, ?) '
+        'ON CONFLICT(name) DO UPDATE SET value = excluded.value',
+      );
+      try {
+        for (final entry in values.entries) {
+          statement.execute([entry.key, entry.value]);
+        }
+      } finally {
+        statement.close();
+      }
+    }
+  }
 
   /// 读取单首歌曲持久化的歌词时间偏移，未设置时返回零偏移。
   Duration readLyricOffset(String trackId) {
@@ -193,24 +340,38 @@ class SessionStore {
   }
 
   SavedSession read() {
-    // 老队列中的本地歌曲可能没有时长，优先复用上次实际播放时测出的值。
-    final rows = _database.select('''
-      SELECT queue.*, history.duration_ms AS played_duration_ms FROM queue
-      LEFT JOIN playback_history AS history ON history.id = queue.id
-      ORDER BY slot
-    ''');
-    final tracks = rows.map((row) {
-      final track = _trackFromRow(row);
-      final playedMs = row['played_duration_ms'] as int? ?? 0;
-      return track.duration == Duration.zero && playedMs > 0
-          ? track.copyWith(duration: Duration(milliseconds: playedMs)) : track;
-    }).toList();
-    final state = _database.select('SELECT * FROM playback').firstOrNull;
-    return SavedSession(
-      tracks,
-      (state?['queue_index'] as int?) ?? 0,
-      Duration(milliseconds: (state?['position_ms'] as int?) ?? 0),
-    );
+    // 同一只读事务内一致读取队列、位置与 revision，确保可信队列基线与返回曲目严格对应。
+    var inTransaction = false;
+    try {
+      _database.execute('BEGIN');
+      inTransaction = true;
+      // 老队列中的本地歌曲可能没有时长，优先复用上次实际播放时测出的值。
+      final rows = _database.select('''
+        SELECT queue.*, history.duration_ms AS played_duration_ms FROM queue
+        LEFT JOIN playback_history AS history ON history.id = queue.id
+        ORDER BY slot
+      ''');
+      final state = _database.select('SELECT * FROM playback').firstOrNull;
+      _database.execute('COMMIT');
+      inTransaction = false;
+      final tracks = rows.map((row) {
+        final track = _trackFromRow(row);
+        final playedMs = row['played_duration_ms'] as int? ?? 0;
+        return track.duration == Duration.zero && playedMs > 0
+            ? track.copyWith(duration: Duration(milliseconds: playedMs)) : track;
+      }).toList();
+      final rev = state?['revision'] as int?;
+      _positionRevision = rev;
+      _trustedQueueRevision = rev;
+      return SavedSession(
+        tracks,
+        (state?['queue_index'] as int?) ?? 0,
+        Duration(milliseconds: (state?['position_ms'] as int?) ?? 0),
+      );
+    } catch (_) {
+      _rollbackSafely(inTransaction);
+      rethrow;
+    }
   }
 
   static Track _trackFromRow(Row row) => Track(
@@ -249,49 +410,321 @@ class SessionStore {
   void appendQueue(SavedSession session, int firstNewSlot, {List<String>? originalOrder}) =>
       _writeQueue(session, originalOrder: originalOrder, firstNewSlot: firstNewSlot);
 
-  void _writeQueue(
-    SavedSession session, {required List<String>? originalOrder, int? firstNewSlot}
-  ) {
-    // 队列和播放位置一起提交，避免重启时位置指向旧队列。
-    final previousRevision = _positionRevision;
-    _database.execute('BEGIN');
+  /// 在单个 `BEGIN IMMEDIATE` 事务内增量持久化单曲移动；若位移超过阈值或版本/槽位不匹配，
+  /// 则在同事务内安全退回全量快照写入，避免过期增量污染其他队列。
+  ///
+  /// 返回 `true` 表示本次走了增量平移路径，返回 `false` 表示已退回全量写入。
+  bool moveQueueItem(
+    SavedSession session, {
+    required int from,
+    required int to,
+    required String trackId,
+    required String destinationTrackId,
+    List<String>? originalOrder,
+    int incrementalThreshold = incrementalShiftThreshold,
+  }) {
+    final length = session.tracks.length;
+    if (length == 0 ||
+        from < 0 ||
+        from >= length ||
+        to < 0 ||
+        to >= length ||
+        from == to ||
+        session.tracks[to].id != trackId) {
+      replaceQueue(session, originalOrder: originalOrder);
+      return false;
+    }
+    final distance = (from - to).abs();
+    final previousPositionRevision = _positionRevision;
+    final previousTrustedQueueRevision = _trustedQueueRevision;
+    var inTransaction = false;
     try {
-      if (firstNewSlot == null) _database.execute('DELETE FROM queue');
-      final insert = _database.prepare(
-        'INSERT INTO queue (slot, id, title, source, lyrics, artist, art_uri, duration_ms, album_audio_id, album_id, audio_quality) '
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      );
-      try {
-        for (var slot = firstNewSlot ?? 0; slot < session.tracks.length; slot++) {
-          final track = session.tracks[slot];
-          insert.execute([
-            slot,
-            track.id,
-            track.title,
-            track.source.toString(),
-            track.lyrics,
-            track.artist,
-            track.artUri?.toString(),
-            track.duration.inMilliseconds,
-            track.albumAudioId,
-            track.albumId,
-            track.audioQuality?.apiName,
-          ]);
+      _database.execute('BEGIN IMMEDIATE');
+      inTransaction = true;
+      final canIncremental =
+          distance <= incrementalThreshold &&
+          _canApplyIncrementalMove(
+            session,
+            from: from,
+            to: to,
+            trackId: trackId,
+            destinationTrackId: destinationTrackId,
+            expectedRevision: previousTrustedQueueRevision,
+          );
+      if (canIncremental) {
+        // 先将源槽位移到空闲负槽位 -1，按空位方向逐个平移，再填回目标槽位，防止主键碰撞。
+        _database.execute('UPDATE queue SET slot = -1 WHERE slot = ?', [from]);
+        final shift = _database.prepare('UPDATE queue SET slot = ? WHERE slot = ?');
+        try {
+          if (from < to) {
+            for (var slot = from + 1; slot <= to; slot++) {
+              shift.execute([slot - 1, slot]);
+            }
+          } else {
+            for (var slot = from - 1; slot >= to; slot--) {
+              shift.execute([slot + 1, slot]);
+            }
+          }
+        } finally {
+          shift.close();
         }
-      } finally {
-        insert.close();
+        _database.execute('UPDATE queue SET slot = ? WHERE slot = -1', [to]);
+        final nextRevision = _upsertPositionRow(session.index, session.position);
+        savePreference('shuffle_original', jsonEncode(originalOrder));
+        _database.execute('COMMIT');
+        inTransaction = false;
+        _positionRevision = nextRevision;
+        _trustedQueueRevision = nextRevision;
+        return true;
       }
-      savePosition(session.index, session.position);
-      savePreference('shuffle_original', jsonEncode(originalOrder));
+      final nextRevision = _rewriteQueueRows(session, originalOrder: originalOrder);
       _database.execute('COMMIT');
+      inTransaction = false;
+      _positionRevision = nextRevision;
+      _trustedQueueRevision = nextRevision;
+      return false;
     } catch (_) {
-      _database.execute('ROLLBACK');
-      _positionRevision = previousRevision;
+      _rollbackSafely(inTransaction);
+      _positionRevision = previousPositionRevision;
+      _trustedQueueRevision = previousTrustedQueueRevision;
       rethrow;
     }
   }
 
-  void savePosition(int index, Duration position) {
+  /// 在单个 `BEGIN IMMEDIATE` 事务内增量持久化单曲移除；尾删仅改 1 行，
+  /// 中前段平移超过阈值或版本/槽位不匹配时在同事务内安全退回全量写入。
+  ///
+  /// 返回 `true` 表示本次走了增量删除路径，返回 `false` 表示已退回全量写入。
+  bool removeQueueItem(
+    SavedSession session, {
+    required int slot,
+    required String trackId,
+    List<String>? originalOrder,
+    int incrementalThreshold = incrementalShiftThreshold,
+  }) {
+    final previousLength = session.tracks.length + 1;
+    if (slot < 0 || slot >= previousLength) {
+      replaceQueue(session, originalOrder: originalOrder);
+      return false;
+    }
+    final shiftCount = previousLength - 1 - slot;
+    final previousPositionRevision = _positionRevision;
+    final previousTrustedQueueRevision = _trustedQueueRevision;
+    var inTransaction = false;
+    try {
+      _database.execute('BEGIN IMMEDIATE');
+      inTransaction = true;
+      final canIncremental =
+          shiftCount <= incrementalThreshold &&
+          _canApplyIncrementalRemove(
+            session,
+            slot: slot,
+            trackId: trackId,
+            previousLength: previousLength,
+            expectedRevision: previousTrustedQueueRevision,
+          );
+      if (canIncremental) {
+        _database.execute('DELETE FROM queue WHERE slot = ?', [slot]);
+        if (shiftCount > 0) {
+          final shift = _database.prepare('UPDATE queue SET slot = ? WHERE slot = ?');
+          try {
+            for (var current = slot + 1; current < previousLength; current++) {
+              shift.execute([current - 1, current]);
+            }
+          } finally {
+            shift.close();
+          }
+        }
+        final nextRevision = _upsertPositionRow(session.index, session.position);
+        savePreference('shuffle_original', jsonEncode(originalOrder));
+        _database.execute('COMMIT');
+        inTransaction = false;
+        _positionRevision = nextRevision;
+        _trustedQueueRevision = nextRevision;
+        return true;
+      }
+      final nextRevision = _rewriteQueueRows(session, originalOrder: originalOrder);
+      _database.execute('COMMIT');
+      inTransaction = false;
+      _positionRevision = nextRevision;
+      _trustedQueueRevision = nextRevision;
+      return false;
+    } catch (_) {
+      _rollbackSafely(inTransaction);
+      _positionRevision = previousPositionRevision;
+      _trustedQueueRevision = previousTrustedQueueRevision;
+      rethrow;
+    }
+  }
+
+  bool _canApplyIncrementalMove(
+    SavedSession session, {
+    required int from,
+    required int to,
+    required String trackId,
+    required String destinationTrackId,
+    required int? expectedRevision,
+  }) {
+    final length = session.tracks.length;
+    final dbRevision = _database
+        .select('SELECT revision FROM playback WHERE singleton = 1')
+        .firstOrNull?['revision'] as int?;
+    // 跨连接修改或尚未建立 revision 基线时，先重读判定并退回整写，避免过期增量套到别的队列。
+    if (expectedRevision == null || dbRevision != expectedRevision) {
+      return false;
+    }
+    final stats = _database.select(
+      'SELECT COUNT(*) AS count, MIN(slot) AS min_slot, MAX(slot) AS max_slot FROM queue',
+    ).single;
+    if (stats['count'] != length ||
+        stats['min_slot'] != 0 ||
+        stats['max_slot'] != length - 1) {
+      return false;
+    }
+    final fromId = _database
+        .select('SELECT id FROM queue WHERE slot = ?', [from])
+        .firstOrNull?['id'] as String?;
+    if (fromId != trackId) return false;
+    final toId = _database
+        .select('SELECT id FROM queue WHERE slot = ?', [to])
+        .firstOrNull?['id'] as String?;
+    return toId == destinationTrackId;
+  }
+
+  bool _canApplyIncrementalRemove(
+    SavedSession session, {
+    required int slot,
+    required String trackId,
+    required int previousLength,
+    required int? expectedRevision,
+  }) {
+    final dbRevision = _database
+        .select('SELECT revision FROM playback WHERE singleton = 1')
+        .firstOrNull?['revision'] as int?;
+    if (expectedRevision == null || dbRevision != expectedRevision) {
+      return false;
+    }
+    final stats = _database.select(
+      'SELECT COUNT(*) AS count, MIN(slot) AS min_slot, MAX(slot) AS max_slot FROM queue',
+    ).single;
+    if (stats['count'] != previousLength ||
+        stats['min_slot'] != 0 ||
+        stats['max_slot'] != previousLength - 1) {
+      return false;
+    }
+    final targetId = _database
+        .select('SELECT id FROM queue WHERE slot = ?', [slot])
+        .firstOrNull?['id'] as String?;
+    if (targetId != trackId) return false;
+    if (slot > 0) {
+      final prevId = _database
+          .select('SELECT id FROM queue WHERE slot = ?', [slot - 1])
+          .firstOrNull?['id'] as String?;
+      if (prevId != session.tracks[slot - 1].id) return false;
+    }
+    if (slot < session.tracks.length) {
+      final nextId = _database
+          .select('SELECT id FROM queue WHERE slot = ?', [slot + 1])
+          .firstOrNull?['id'] as String?;
+      if (nextId != session.tracks[slot].id) return false;
+    }
+    return true;
+  }
+
+  void _writeQueue(
+    SavedSession session, {required List<String>? originalOrder, int? firstNewSlot}
+  ) {
+    // 队列和播放位置一起提交，避免重启时位置指向旧队列。
+    final previousPositionRevision = _positionRevision;
+    final previousTrustedQueueRevision = _trustedQueueRevision;
+    var inTransaction = false;
+    try {
+      _database.execute('BEGIN IMMEDIATE');
+      inTransaction = true;
+      var effectiveFirstNewSlot = firstNewSlot;
+      if (effectiveFirstNewSlot != null) {
+        final dbRevision = _database
+            .select('SELECT revision FROM playback WHERE singleton = 1')
+            .firstOrNull?['revision'] as int?;
+        final stats = _database.select(
+          'SELECT COUNT(*) AS count, MIN(slot) AS min_slot, MAX(slot) AS max_slot FROM queue',
+        ).single;
+        // 仅当本连接仍持有已确认一致的队列基线、磁盘 revision 匹配且边界槽位吻合时才走尾加，
+        // 否则在同事务退回全量写入，防止跨连接等长换单后混写。
+        var prefixMatches =
+            effectiveFirstNewSlot > 0 &&
+            effectiveFirstNewSlot <= session.tracks.length &&
+            previousTrustedQueueRevision != null &&
+            dbRevision == previousTrustedQueueRevision &&
+            stats['count'] == effectiveFirstNewSlot &&
+            stats['min_slot'] == 0 &&
+            stats['max_slot'] == effectiveFirstNewSlot - 1;
+        if (prefixMatches) {
+          final firstId = _database
+              .select('SELECT id FROM queue WHERE slot = 0')
+              .firstOrNull?['id'] as String?;
+          final lastId = _database
+              .select('SELECT id FROM queue WHERE slot = ?', [effectiveFirstNewSlot - 1])
+              .firstOrNull?['id'] as String?;
+          prefixMatches =
+              firstId == session.tracks[0].id &&
+              lastId == session.tracks[effectiveFirstNewSlot - 1].id;
+        }
+        if (!prefixMatches) effectiveFirstNewSlot = null;
+      }
+      final nextRevision = _rewriteQueueRows(
+        session,
+        originalOrder: originalOrder,
+        firstNewSlot: effectiveFirstNewSlot,
+      );
+      _database.execute('COMMIT');
+      inTransaction = false;
+      _positionRevision = nextRevision;
+      _trustedQueueRevision = nextRevision;
+    } catch (_) {
+      _rollbackSafely(inTransaction);
+      _positionRevision = previousPositionRevision;
+      _trustedQueueRevision = previousTrustedQueueRevision;
+      rethrow;
+    }
+  }
+
+  int _rewriteQueueRows(
+    SavedSession session, {
+    required List<String>? originalOrder,
+    int? firstNewSlot,
+  }) {
+    if (firstNewSlot == null) _database.execute('DELETE FROM queue');
+    final insert = _database.prepare(
+      'INSERT INTO queue (slot, id, title, source, lyrics, artist, art_uri, duration_ms, album_audio_id, album_id, audio_quality) '
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    try {
+      for (var slot = firstNewSlot ?? 0; slot < session.tracks.length; slot++) {
+        final track = session.tracks[slot];
+        insert.execute([
+          slot,
+          track.id,
+          track.title,
+          track.source.toString(),
+          track.lyrics,
+          track.artist,
+          track.artUri?.toString(),
+          track.duration.inMilliseconds,
+          track.albumAudioId,
+          track.albumId,
+          track.audioQuality?.apiName,
+        ]);
+      }
+    } finally {
+      insert.close();
+    }
+    final nextRevision = _upsertPositionRow(session.index, session.position);
+    savePreference('shuffle_original', jsonEncode(originalOrder));
+    return nextRevision;
+  }
+
+  int _upsertPositionRow(int index, Duration position) {
     final rows = _database.select(
       '''
       INSERT INTO playback (singleton, queue_index, position_ms, revision) VALUES (1, ?, ?, 1)
@@ -303,7 +736,43 @@ class SessionStore {
     ''',
       [index, position.inMilliseconds],
     );
-    _positionRevision = rows.single['revision'] as int;
+    return rows.single['revision'] as int;
+  }
+
+  void _rollbackSafely(bool inTransaction) {
+    if (!inTransaction) return;
+    try {
+      _database.execute('ROLLBACK');
+    } catch (_) {}
+  }
+
+  void savePosition(int index, Duration position) {
+    final previousPositionRevision = _positionRevision;
+    final previousTrustedQueueRevision = _trustedQueueRevision;
+    var inTransaction = false;
+    try {
+      _database.execute('BEGIN IMMEDIATE');
+      inTransaction = true;
+      final beforeRevision = _database
+          .select('SELECT revision FROM playback WHERE singleton = 1')
+          .firstOrNull?['revision'] as int?;
+      final nextRevision = _upsertPositionRow(index, position);
+      _database.execute('COMMIT');
+      inTransaction = false;
+      _positionRevision = nextRevision;
+      // 仅当写锁内证实磁盘 revision 仍等于本连接队列基线时，才同步推进队列基线；
+      // 若外部连接曾写入过磁盘，立即吊销增量资格，后续队列改动走安全整写。
+      _trustedQueueRevision =
+          previousTrustedQueueRevision != null &&
+              beforeRevision == previousTrustedQueueRevision
+          ? nextRevision
+          : null;
+    } catch (_) {
+      _rollbackSafely(inTransaction);
+      _positionRevision = previousPositionRevision;
+      _trustedQueueRevision = previousTrustedQueueRevision;
+      rethrow;
+    }
   }
 
   Future<void> savePeriodicPosition(int index, Duration position) async {

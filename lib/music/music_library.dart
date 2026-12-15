@@ -1,14 +1,13 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:convert';
-import 'dart:io' show File;
+import 'dart:math' as math;
 
-import 'package:audio_service/audio_service.dart' show MediaItem;
 import 'package:flutter/foundation.dart';
 import 'package:synchronized/synchronized.dart';
 
 import '../account/account.dart';
 import '../account/kugou/kugou_auth.dart';
+import '../account/kugou/kugou_client.dart';
 import '../player/playback.dart';
 import '../player/session_store.dart';
 import '../player/lyrics.dart';
@@ -19,6 +18,10 @@ import 'kugou_catalog_api.dart';
 import 'kugou_cloud_upload.dart';
 import 'kugou_music_api.dart';
 import 'kugou_playlist_api.dart';
+import 'music_playback_commands.dart';
+import 'music_playlist_playback.dart';
+import 'music_source_resolver.dart';
+import 'ordered_requests.dart';
 import 'playlist_import.dart';
 import 'song.dart';
 
@@ -41,15 +44,56 @@ class ResolvedTrack {
 /// 界面上所有与酷狗内容相关的动作都经过这里，好处是「取播放地址」这条最容
 /// 易失败的链路只有一个实现，缓存与错误文案也只有一份。
 class MusicLibrary extends ChangeNotifier {
-  MusicLibrary(this._account, {SessionStore? store})
-    : _store = store, discoverCache = DiscoverCache(store) {
-    _clientReady = _account.client != null;
+  MusicLibrary(this._account, {SessionStore? store, DateTime Function()? now})
+    : _store = store,
+      _now = now ?? DateTime.now,
+      discoverCache = DiscoverCache(store) {
+    _lastClient = _account.client;
+    _favoriteOwner = _favoriteScope(_account.session);
+    _sourceResolver = MusicSourceResolver(
+      account: _account,
+      api: () => api,
+      readyApi: () => _readyApi,
+      isDisposed: () => _disposed,
+      contextGeneration: () => _contextSwitchGeneration,
+      songCover: _songCover,
+      coverUri: _coverUri,
+      searchSongs: search,
+      cloudTracks: cloudTracks,
+      findSongByHashCallback: findSongByHash,
+      songUrlCallback: songUrl,
+      playCloud: playCloud,
+      cacheLimit: _cacheLimit,
+    );
+    _playbackCommands = MusicPlaybackCommands(
+      account: _account,
+      readyApi: () => _readyApi,
+      isDisposed: () => _disposed,
+      contextGeneration: () => _contextSwitchGeneration,
+      coverUri: _coverUri,
+      findCatalogTrack: _sourceResolver.findCatalogTrack,
+      songUrl: songUrl,
+      resolve: resolve,
+    );
+    _playlistPlayback = MusicPlaylistPlayback(
+      account: _account,
+      isDisposed: () => _disposed,
+      contextGeneration: () => _contextSwitchGeneration,
+      songCover: _songCover,
+      resolve: resolve,
+      personalFmSongs: personalFmSongs,
+      playbackBatchSize: _playbackBatchSize,
+    );
     _account.addListener(_onAccountChanged);
   }
 
   final Account _account;
   final SessionStore? _store;
+  final DateTime Function() _now;
   final DiscoverCache discoverCache;
+  late final MusicSourceResolver _sourceResolver;
+  late final MusicPlaybackCommands _playbackCommands;
+  late final MusicPlaylistPlayback _playlistPlayback;
   static const _searchHistoryKey = 'search_history';
   static const _searchHistoryLimit = 20;
   late List<String> _searchHistory = _readSearchHistory();
@@ -58,8 +102,8 @@ class MusicLibrary extends ChangeNotifier {
   static const _cacheLimit = 400;
   static const _playbackBatchSize = 5;
   static const _favoriteCacheDuration = Duration(minutes: 3);
+  static const _maxConcurrentCoverBatches = 2;
 
-  final _urlCache = <(String, int, AudioQuality), SongUrl>{};
   final _covers = <(bool, int), String>{};
   final _pendingCovers = <(bool, int), Future<Map<int, String>>>{};
   final _artistImages = <String, List<String>>{};
@@ -67,13 +111,100 @@ class MusicLibrary extends ChangeNotifier {
   final _chorusStarts = <String, Future<Duration?>>{};
   final _favoriteCommands = Lock();
   final _favoriteSongs = <String, Song>{};
-  final _favoriteRequests = <((int, String), String), Future<bool>>{};
+  final _favoriteAliases = Map<Song, Set<String>>.identity();
+  /// 独立保留按收藏时间倒序的「我喜欢」有序快照，保留重复项、原始 hash 大小写、albumAudioId 与 fileId。
+  List<Song> _favoriteOrderedSongs = const [];
+  bool _hasFavoriteSnapshot = false;
+  _FavoriteContext? _favoriteSnapshotContext;
+  Playlist? _favoriteSnapshotPlaylist;
+  /// 单监听直存 VoidCallback，同键出现多监听时再升格为 Set，减少长列表滚动时的短生命周期集合分配。
+  final _favoriteListeners = <String, Object>{};
+  final _favoriteBusyKeys = <(_FavoriteContext, String), int>{};
+  final _favoriteRequests = <(_FavoriteContext, String), Future<bool>>{};
+  final _favoriteListChanges = _SignalNotifier();
+  FavoriteListChange? _lastFavoriteListChange;
+  int _favoriteListRevision = 0;
   (int, String)? _favoriteOwner;
-  Future<void>? _favoritesLoad;
+  _PendingFavoriteLoad? _favoritesLoad;
   Playlist? _favoritePlaylist;
   DateTime? _favoritesReadAt;
   bool _disposed = false;
-  late bool _clientReady;
+  KugouClient? _lastClient;
+  int _contextSwitchGeneration = 0;
+
+  /// 收藏列表发生增删、快照刷新或换号清空时的结构事件，供「我喜欢」页原位更新或按需重载。
+  Listenable get favoriteListChanges => _favoriteListChanges;
+
+  /// 最近一次收藏列表结构事件，配合 [favoriteListChanges] 区分本地原位变更与未知结构变更。
+  FavoriteListChange? get lastFavoriteListChange => _lastFavoriteListChange;
+
+  /// 单调递增的收藏快照版本号，防止列表页重复应用同一轮快照或触发循环刷新。
+  int get favoriteListRevision => _favoriteListRevision;
+
+  /// 返回当前账号、令牌与客户端对应的有序「我喜欢」快照；完整空列表也会返回非空列表。
+  List<Song>? cachedLikedSongs({Playlist? playlist}) {
+    final context = _currentFavoriteContext();
+    if (!_hasValidFavoriteSnapshot(context, playlist: playlist)) return null;
+    return _favoriteOrderedSongs;
+  }
+
+  /// 当前账号的「我喜欢」有序快照是否处于新鲜窗口内。
+  bool hasFreshLikedSnapshot({Playlist? playlist}) =>
+      _hasValidFavoriteSnapshot(_currentFavoriteContext(), playlist: playlist) &&
+      _favoriteCacheFresh;
+
+  void _addFavoriteKeyListener(String key, VoidCallback listener) {
+    final existing = _favoriteListeners[key];
+    if (existing == null) {
+      _favoriteListeners[key] = listener;
+    } else if (existing is Set<VoidCallback>) {
+      existing.add(listener);
+    } else if (existing != listener) {
+      _favoriteListeners[key] = <VoidCallback>{existing as VoidCallback, listener};
+    }
+  }
+
+  void _removeFavoriteKeyListener(String key, VoidCallback listener) {
+    final existing = _favoriteListeners[key];
+    if (existing == null) return;
+    if (existing is Set<VoidCallback>) {
+      existing.remove(listener);
+      if (existing.isEmpty) {
+        _favoriteListeners.remove(key);
+      } else if (existing.length == 1) {
+        _favoriteListeners[key] = existing.first;
+      }
+    } else if (existing == listener) {
+      _favoriteListeners.remove(key);
+    }
+  }
+
+  /// 按歌曲规范化 ID 与 `albumAudioId` 注册精准红心监听，避免整页重建与 sync* 迭代开销。
+  void addFavoriteListener(Song song, VoidCallback listener) {
+    if (_disposed) return;
+    _addFavoriteKeyListener(song.id.toUpperCase(), listener);
+    if (song.albumAudioId > 0) {
+      _addFavoriteKeyListener('album-audio:${song.albumAudioId}', listener);
+    }
+  }
+
+  /// 注销指定歌曲的精准红心监听并及时清理空槽。
+  void removeFavoriteListener(Song song, VoidCallback listener) {
+    _removeFavoriteKeyListener(song.id.toUpperCase(), listener);
+    if (song.albumAudioId > 0) {
+      _removeFavoriteKeyListener('album-audio:${song.albumAudioId}', listener);
+    }
+  }
+
+  /// 返回当前账号、令牌、客户端与切换代数快照，供播放器在命令锁内复验来源一致性。
+  Object? currentSourceContext() => _disposed
+      ? null
+      : (
+          _account.session?.userid,
+          _account.session?.token,
+          _account.client,
+          _contextSwitchGeneration,
+        );
 
   KugouMusicApi? get api {
     final client = _account.client;
@@ -83,27 +214,71 @@ class MusicLibrary extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _contextSwitchGeneration++;
+    _pendingFullFmLoads.clear();
+    _discoverFmLoads.clear();
+    discoverCache.flush();
+    _favoriteListeners.clear();
+    _favoriteAliases.clear();
+    _favoriteSongs.clear();
+    _favoriteOrderedSongs = const [];
+    _hasFavoriteSnapshot = false;
+    _favoriteSnapshotContext = null;
+    _favoriteSnapshotPlaylist = null;
+    _favoritesLoad = null;
+    _favoritePlaylist = null;
+    _favoritesReadAt = null;
+    _favoriteBusyKeys.clear();
+    _favoriteRequests.clear();
+    _favoriteListChanges.dispose();
+    _sourceResolver.clearUrlCache();
     _account.removeListener(_onAccountChanged);
     super.dispose();
   }
 
+  void _emitFavoriteListChange(FavoriteListChange Function(int revision) build) {
+    if (_disposed) return;
+    final revision = ++_favoriteListRevision;
+    _lastFavoriteListChange = build(revision);
+    _favoriteListChanges.emit();
+  }
+
   void _onAccountChanged() {
-    // 换账号会改变会员权限，旧的播放地址可能已经是低音质了。
-    _urlCache.clear();
-    final ready = _account.client != null;
-    final clientChanged = _clientReady != ready;
-    _clientReady = ready;
+    // 换账号、换令牌或客户端实例变更都会影响授权与会员权限，清空地址与收藏缓存并阻断旧请求回写。
+    _sourceResolver.clearUrlCache();
+    final currentClient = _account.client;
+    final clientChanged = !identical(_lastClient, currentClient);
+    _lastClient = currentClient;
     final owner = _favoriteScope(_account.session);
-    if (owner != _favoriteOwner) {
+    final ownerChanged = owner != _favoriteOwner;
+    if (ownerChanged || clientChanged) {
+      final previousOwner = _favoriteOwner;
+      final affectedKeys = <String>{
+        ..._favoriteSongs.keys,
+        if (previousOwner != null)
+          for (final entry in _favoriteBusyKeys.keys)
+            if (entry.$1.userid == previousOwner.$1 && entry.$1.token == previousOwner.$2)
+              entry.$2,
+      };
+      _contextSwitchGeneration++;
+      _pendingFullFmLoads.clear();
+      _discoverFmLoads.clear();
       _favoriteOwner = owner;
       _favoriteSongs.clear();
+      _favoriteAliases.clear();
+      _favoriteOrderedSongs = const [];
+      _hasFavoriteSnapshot = false;
+      _favoriteSnapshotContext = null;
+      _favoriteSnapshotPlaylist = null;
       _favoritesLoad = null;
       _favoritePlaylist = null;
       _favoritesReadAt = null;
+      _notifyFavoriteKeys(affectedKeys);
+      _emitFavoriteListChange((revision) => FavoriteListChange.reset(revision: revision));
       notifyListeners();
-      unawaited(loadFavorites());
-    } else if (clientChanged) {
-      notifyListeners();
+      if (ownerChanged && owner != null) {
+        unawaited(loadFavorites());
+      }
     }
   }
 
@@ -215,53 +390,158 @@ class MusicLibrary extends ChangeNotifier {
 
   Future<void> deleteCloudTrack(CloudTrack track) => _readyApi.deleteCloudTrack(track);
 
-  Future<PlaybackOutcome> playCloud(CloudTrack item, Playback player, {bool resumeCurrent = false}) async {
-    try {
-      final address = await _readyApi.cloudAddress(item);
-      if (_account.session?.userid != item.userid) {
-        return const PlaybackOutcome.failed('账号已变化，请重新点播。');
-      }
-      await player.playTracks([
-        Track(
-          id: item.id, title: item.song.title, source: address,
-          artist: item.song.artist, duration: item.song.duration,
-          artUri: _coverUri(item.song.albumImage),
-          albumAudioId: item.song.albumAudioId, albumId: item.song.albumId,
-        ),
-      ], resumeCurrent: resumeCurrent);
-      return const PlaybackOutcome.started();
-    } on KugouFailure catch (error) {
-      return PlaybackOutcome.failed(error.message);
-    } catch (_) {
-      return const PlaybackOutcome.failed('无法播放这首云盘音乐。');
-    }
-  }
+  Future<PlaybackOutcome> playCloud(
+    CloudTrack item,
+    Playback player, {
+    bool resumeCurrent = false,
+  }) => _playbackCommands.playCloud(item, player, resumeCurrent: resumeCurrent);
 
   Future<List<Song>> freeListenSongs() async =>
       await api?.freeListenSongs() ?? const [];
 
-  Future<List<Song>> personalFmSongs({Set<String> excludeIds = const {}}) async =>
-      completeCovers(await api?.personalFmSongs(excludeIds: excludeIds) ?? const []);
+  /// 私人 FM 单批读取（每批内部连续请求 3 页并去重，与发现页分页及队尾续批区分）。
+  Future<List<Song>> personalFmSongs({
+    Set<String> excludeIds = const {},
+    bool Function()? isCurrent,
+  }) async {
+    if (isCurrent?.call() == false) return const [];
+    final songs = await api?.personalFmSongs(
+      excludeIds: excludeIds,
+      isCurrent: isCurrent,
+    ) ?? const [];
+    if (songs.isEmpty || isCurrent?.call() == false) return const [];
+    final completed = await completeCovers(songs, isCurrent: isCurrent);
+    if (isCurrent?.call() == false) return const [];
+    return completed;
+  }
 
   final _startupFmPagination = Lock();
-  int? _startupFmExhaustedFor;
+  /// 将耗尽状态绑定到 `(userid, fmVersion)`，避免刷新或冲突重读新快照后沿用旧耗尽标记，且查询纯内存不查库。
+  (int, int)? _startupFmExhaustedFor;
   final _recommendedPlaylists = <(int?, int), Future<List<Playlist>>>{};
   late final int? _discoverStartupOwner = _account.session?.userid;
-  final _discoverFmLoads = <int, Future<List<Song>>>{};
+  /// 按 `(userid, contextGeneration)` 隔离首批 FM 刷新请求，避免旧来源晚回或取消占用新来源首刷。
+  final _discoverFmLoads = <(int, int), Future<List<Song>>>{};
   final _discoverPlaylistLoads = <int?, Future<List<Playlist>>>{};
+  /// 合并同一 `(userid, contextGeneration)` 的并发完整 FM 磁盘恢复请求，避免重复解码。
+  final _pendingFullFmLoads = <(int, int), Future<List<Song>?>>{};
 
-  bool get startupFmExhausted => _startupFmExhaustedFor != null &&
-      _account.session?.userid == _startupFmExhaustedFor;
+  /// 当前账号私人 FM 内存快照版本号（纯内存读取，不触发磁盘查询）。
+  int get startupFmVersion {
+    final owner = _account.session?.userid;
+    return owner == null ? 0 : discoverCache.fmVersion(owner);
+  }
 
-  Future<List<Song>> startupFmSongs() => _loadStartupFm(refresh: false);
+  bool get startupFmExhausted {
+    final exhausted = _startupFmExhaustedFor;
+    final owner = _account.session?.userid;
+    if (exhausted == null || owner == null || exhausted.$1 != owner) return false;
+    final version = discoverCache.fmVersion(owner);
+    return version != 0 && version == exhausted.$2;
+  }
+
+  /// 按需异步加载当前账号的完整私人 FM 缓存快照，同一上下文内的并发调用自动合流。
+  Future<List<Song>?> ensureFullFmLoaded() {
+    if (_disposed) return SynchronousFuture(null);
+    final scope = accountScope(_account.session);
+    if (scope == null) return SynchronousFuture(null);
+    final owner = scope.$1;
+    final client = _account.client;
+    final generation = _contextSwitchGeneration;
+    final key = (owner, generation);
+    final existing = _pendingFullFmLoads[key];
+    if (existing != null) return existing;
+    late final Future<List<Song>?> future;
+    future = () async {
+      try {
+        final loaded = await discoverCache.loadFmAsync(owner);
+        if (_disposed ||
+            _contextSwitchGeneration != generation ||
+            !sameAccountContext(_account, scope, client)) {
+          return null;
+        }
+        return loaded;
+      } finally {
+        if (identical(_pendingFullFmLoads[key], future)) {
+          _pendingFullFmLoads.remove(key);
+        }
+      }
+    }();
+    _pendingFullFmLoads[key] = future;
+    return future;
+  }
+
+  Future<List<Song>> startupFmSongs() async {
+    if (_disposed) return const [];
+    final scope = accountScope(_account.session);
+    if (scope == null) return const [];
+    final client = _account.client;
+    final generation = _contextSwitchGeneration;
+    final cached = await ensureFullFmLoaded();
+    // 区分「请求已因切号/换客户端/销毁而过期」与「本账号磁盘未命中」，过期直接返回空。
+    if (_disposed ||
+        _contextSwitchGeneration != generation ||
+        !sameAccountContext(_account, scope, client)) {
+      return const [];
+    }
+    if (cached != null) return cached;
+    return _loadStartupFm(
+      refresh: false,
+      checkCache: false,
+      expectedScope: scope,
+      expectedClient: client,
+      expectedGeneration: generation,
+    );
+  }
 
   /// 首次打开发现页时刷新，后续路由重建共用请求和缓存中的分页结果。
   Future<List<Song>> discoverFmSongs() async {
-    final owner = _account.session?.userid;
-    if (owner == null) return const [];
+    final scope = accountScope(_account.session);
+    if (scope == null || _disposed) return const [];
+    final owner = scope.$1;
+    final client = _account.client;
+    final generation = _contextSwitchGeneration;
     final refresh = owner == _discoverStartupOwner;
-    final firstBatch = await _discoverFmLoads.putIfAbsent(owner, () => _loadStartupFm(refresh: refresh));
-    return discoverCache.readFm(owner) ?? firstBatch;
+    final key = (owner, generation);
+    final pending = _discoverFmLoads.putIfAbsent(
+      key,
+      () => _loadStartupFm(
+        refresh: refresh,
+        expectedScope: scope,
+        expectedClient: client,
+        expectedGeneration: generation,
+      ),
+    );
+    final List<Song> firstBatch;
+    try {
+      firstBatch = await pending;
+    } catch (_) {
+      if (identical(_discoverFmLoads[key], pending)) {
+        _discoverFmLoads.remove(key);
+      }
+      rethrow;
+    }
+    if (_disposed ||
+        _contextSwitchGeneration != generation ||
+        !sameAccountContext(_account, scope, client)) {
+      if (identical(_discoverFmLoads[key], pending)) {
+        _discoverFmLoads.remove(key);
+      }
+      return const [];
+    }
+    if (firstBatch.isEmpty && identical(_discoverFmLoads[key], pending)) {
+      _discoverFmLoads.remove(key);
+    }
+    if (firstBatch.isNotEmpty) {
+      return discoverCache.readFmInMemory(owner) ?? firstBatch;
+    }
+    final fallback = await ensureFullFmLoaded();
+    if (_disposed ||
+        _contextSwitchGeneration != generation ||
+        !sameAccountContext(_account, scope, client)) {
+      return const [];
+    }
+    return fallback ?? firstBatch;
   }
 
   /// 推荐首页每次启动只请求一次，与独立歌单页的分类请求各自管理。
@@ -278,17 +558,75 @@ class MusicLibrary extends ChangeNotifier {
     });
   }
 
-  Future<List<Song>> _loadStartupFm({required bool refresh}) async {
-    final owner = _account.session?.userid;
-    if (owner == null) return const [];
+  Future<List<Song>> _loadStartupFm({
+    required bool refresh,
+    bool checkCache = true,
+    (int, String)? expectedScope,
+    KugouClient? expectedClient,
+    int? expectedGeneration,
+  }) async {
+    if (_disposed) return const [];
+    final scope = expectedScope ?? accountScope(_account.session);
+    if (scope == null) return const [];
+    final owner = scope.$1;
+    final client = expectedScope != null ? expectedClient : _account.client;
+    final generation = expectedGeneration ?? _contextSwitchGeneration;
+    if (_contextSwitchGeneration != generation ||
+        !sameAccountContext(_account, scope, client)) {
+      return const [];
+    }
     // 刷新和分页串行处理，失败时保留上一批歌曲及其分页状态。
     return _startupFmPagination.synchronized(() async {
-      if (_account.session?.userid != owner) return const [];
-      final cached = discoverCache.readFm(owner);
-      if (!refresh && cached != null) return cached;
-      final songs = await personalFmSongs();
-      if (_account.session?.userid != owner) return const [];
-      discoverCache.saveFm(owner, songs);
+      if (_disposed ||
+          _contextSwitchGeneration != generation ||
+          !sameAccountContext(_account, scope, client)) {
+        return const [];
+      }
+      if (!refresh && checkCache) {
+        final cached = await ensureFullFmLoaded();
+        if (_disposed ||
+            _contextSwitchGeneration != generation ||
+            !sameAccountContext(_account, scope, client)) {
+          return const [];
+        }
+        if (cached != null) return cached;
+      }
+      // 首批在线刷新只取磁盘版本标记，避免同步解码完整历史拖慢发现页首屏。
+      final expectedMarkers = await discoverCache.readFmExpectedMarkersAsync(owner);
+      if (_disposed ||
+          _contextSwitchGeneration != generation ||
+          !sameAccountContext(_account, scope, client)) {
+        return const [];
+      }
+      final version = discoverCache.fmVersion(owner);
+      bool isCurrent() =>
+          !_disposed &&
+          _contextSwitchGeneration == generation &&
+          sameAccountContext(_account, scope, client) &&
+          discoverCache.isFmCurrentForRefresh(
+            owner,
+            expectedVersion: version,
+            expectedMarkers: expectedMarkers,
+          );
+      final songs = await personalFmSongs(isCurrent: isCurrent);
+      if (!isCurrent()) return const [];
+      if (songs.isEmpty) {
+        // 首批在线刷新返回空结果时不覆盖磁盘与内存中的既有历史，保留重试机会；
+        // 真实分页耗尽仍由 appendStartupFmSongs 单独维护。
+        return const [];
+      }
+      final committed = discoverCache.saveFmIfCurrent(
+        owner,
+        songs,
+        expectedVersion: version,
+        expectedMarkers: expectedMarkers,
+      );
+      if (!committed) {
+        if (_startupFmExhaustedFor?.$1 == owner) {
+          _startupFmExhaustedFor = null;
+        }
+        return const [];
+      }
       _startupFmExhaustedFor = null;
       return songs;
     });
@@ -296,18 +634,56 @@ class MusicLibrary extends ChangeNotifier {
 
   /// 翻页只追加新歌曲，发现页和侧栏再次打开时共用已经加载的内容。
   Future<List<Song>> appendStartupFmSongs() async {
-    final owner = _account.session?.userid;
-    if (owner == null) return const [];
+    if (_disposed) return const [];
+    final scope = accountScope(_account.session);
+    if (scope == null) return const [];
+    final owner = scope.$1;
+    final client = _account.client;
+    final generation = _contextSwitchGeneration;
     return _startupFmPagination.synchronized(() async {
-      if (_account.session?.userid != owner) return const [];
-      final songs = discoverCache.readFm(owner) ?? const [];
+      if (_disposed ||
+          _contextSwitchGeneration != generation ||
+          !sameAccountContext(_account, scope, client)) {
+        return const [];
+      }
+      // 先异步校验并加载完整磁盘快照：避免仅按首屏预览去重或把旧快照当最新状态追加。
+      final songs = await ensureFullFmLoaded() ?? const [];
+      if (_disposed ||
+          _contextSwitchGeneration != generation ||
+          !sameAccountContext(_account, scope, client)) {
+        return const [];
+      }
       if (songs.isEmpty || startupFmExhausted) return songs;
-      final more = await personalFmSongs(excludeIds: {for (final song in songs) song.id});
-      if (_account.session?.userid != owner) return const [];
-      _startupFmExhaustedFor = more.isEmpty ? owner : null;
-      if (more.isEmpty) return songs;
-      final combined = List<Song>.unmodifiable([...songs, ...more]);
-      discoverCache.saveFm(owner, combined);
+      final version = discoverCache.fmVersion(owner);
+      bool isCurrent() =>
+          !_disposed &&
+          _contextSwitchGeneration == generation &&
+          sameAccountContext(_account, scope, client) &&
+          discoverCache.fmVersion(owner) == version;
+      final more = await personalFmSongs(
+        excludeIds: discoverCache.fmExcludeIds(owner),
+        isCurrent: isCurrent,
+      );
+      if (!isCurrent()) return const [];
+      // 空批次也走 appendFm 持久化标记校验：若并发刷新导致版本冲突则丢弃旧状态并重读，不为新快照置耗尽。
+      final combined = discoverCache.appendFm(
+        owner,
+        more,
+        expectedVersion: version,
+      );
+      if (combined == null) {
+        // 事务内校验发现磁盘已被并发刷新：appendFm 已丢弃过期状态并重读新快照。
+        if (_startupFmExhaustedFor?.$1 == owner) {
+          _startupFmExhaustedFor = null;
+        }
+        return discoverCache.readFmInMemory(owner) ?? await ensureFullFmLoaded() ?? const [];
+      }
+      if (more.isEmpty || combined.length == songs.length) {
+        // 与当前磁盘持久化标记一致且确实无新增歌曲，仅标记当前账号的该快照版本已耗尽。
+        _startupFmExhaustedFor = (owner, discoverCache.fmVersion(owner));
+        return combined;
+      }
+      _startupFmExhaustedFor = null;
       return combined;
     });
   }
@@ -373,14 +749,14 @@ class MusicLibrary extends ChangeNotifier {
 
   Stream<List<Song>> _playlistPages(
     KugouMusicApi api, Playlist list, {
-    (int, String)? favoriteScope,
+    _FavoriteContext? favoriteContext,
   }) async* {
     const pageSize = 300;
     final seen = <String>{};
     for (var page = 1; ; page++) {
-      if (favoriteScope != null) _requireFavoriteScope(favoriteScope);
+      if (favoriteContext != null) _requireFavoriteContext(favoriteContext);
       final rows = await api.playlistSongs(list, page: page, pageSize: pageSize);
-      if (favoriteScope != null) _requireFavoriteScope(favoriteScope);
+      if (favoriteContext != null) _requireFavoriteContext(favoriteContext);
       if (rows.isEmpty || !seen.add(rows.first.id)) break;
       yield rows;
       if (rows.length < pageSize) break;
@@ -420,15 +796,17 @@ class MusicLibrary extends ChangeNotifier {
       }
       onProgress(++checked, source.tracks.length);
     }
-    final scope = _favoriteScope(session);
+    final favoriteContext = _currentFavoriteContext();
     try {
       for (var index = 0; index < songs.length && canContinue(); index += 30) {
         final batch = songs.skip(index).take(30).toList();
         Future<bool> addBatch() async {
           if (!canContinue()) return false;
           await api.addPlaylistSongs(target, batch);
-          // 导入「我喜欢」与红心使用同一把锁，写入后让缓存重新读取。
-          if (target.isDefault && _ownsFavorites(scope)) _favoritesReadAt = null;
+          // 导入「我喜欢」与红心使用同一把锁，写入后让缓存失效以重新校验服务端顺序。
+          if (target.isDefault && _ownsFavoriteContext(favoriteContext)) {
+            _favoritesReadAt = null;
+          }
           return true;
         }
         try {
@@ -441,7 +819,9 @@ class MusicLibrary extends ChangeNotifier {
         added += batch.length;
       }
     } finally {
-      if (target.isDefault && added > 0 && _ownsFavorites(scope)) {
+      if (target.isDefault && added > 0 && _ownsFavoriteContext(favoriteContext)) {
+        _favoritesReadAt = null;
+        _emitFavoriteListChange((revision) => FavoriteListChange.reset(revision: revision));
         unawaited(loadFavorites());
       }
     }
@@ -467,52 +847,73 @@ class MusicLibrary extends ChangeNotifier {
   }
 
   static (int, String)? _favoriteScope(KugouSession? session) =>
-      session == null ? null : (session.userid, session.token);
+      accountScope(session);
 
-  bool _ownsFavorites((int, String)? scope) => !_disposed && scope != null &&
-      scope == _favoriteScope(_account.session);
-
-  void _requireFavoriteScope((int, String) scope) {
-    if (!_ownsFavorites(scope)) throw const KugouFailure('账号已变化，请重试。');
+  _FavoriteContext? _currentFavoriteContext() {
+    if (_disposed) return null;
+    final session = _account.session;
+    if (session == null || session.userid <= 0 || session.token.isEmpty) {
+      return null;
+    }
+    return (
+      userid: session.userid,
+      token: session.token,
+      client: _account.client,
+      generation: _contextSwitchGeneration,
+    );
   }
 
-  static Iterable<String> _songKeys(Song song) sync* {
-    yield song.id.toUpperCase();
-    if (song.albumAudioId > 0) yield 'album-audio:${song.albumAudioId}';
+  static bool _sameFavoriteContext(_FavoriteContext? a, _FavoriteContext? b) =>
+      a != null &&
+      b != null &&
+      a.userid == b.userid &&
+      a.token == b.token &&
+      identical(a.client, b.client) &&
+      a.generation == b.generation;
+
+  bool _ownsFavoriteContext(_FavoriteContext? context) =>
+      _sameFavoriteContext(context, _currentFavoriteContext());
+
+  void _requireFavoriteContext(_FavoriteContext context) {
+    if (!_ownsFavoriteContext(context)) {
+      throw const KugouFailure('账号已变化，请重试。');
+    }
   }
 
-  bool isFavorite(Song song) {
-    if (!_ownsFavorites(_favoriteOwner) || _favoriteSongs.isEmpty) return false;
-    // 热点查询：列表每行都会检查，直接查表避免构造 sync* 迭代器。
-    if (_favoriteSongs.containsKey(song.id.toUpperCase())) return true;
-    return song.albumAudioId > 0 &&
-        _favoriteSongs.containsKey('album-audio:${song.albumAudioId}');
+  static bool _sameEditablePlaylist(Playlist a, Playlist b, int userid) {
+    final listIdA = a.cloudListIdFor(userid);
+    final listIdB = b.cloudListIdFor(userid);
+    if (listIdA != null && listIdB != null) return listIdA == listIdB;
+    return a.id == b.id;
   }
 
-  bool favoriteBusy(Song song) => _favoriteRequests.isNotEmpty &&
-      _favoriteRequests.containsKey((_favoriteScope(_account.session), song.id.toUpperCase()));
-
-  Future<Playlist> _readLikedPlaylist(KugouMusicApi api, (int, String) scope) async {
-    _requireFavoriteScope(scope);
-    if (_favoritePlaylist case final cached?) return cached;
-    final playlists = await api.userPlaylists(pageSize: 200);
-    _requireFavoriteScope(scope);
-    final liked = likedPlaylist(playlists);
-    if (liked == null) throw const KugouFailure('没有找到「我喜欢」歌单。');
-    return _favoritePlaylist = liked;
+  bool _hasValidFavoriteSnapshot(_FavoriteContext? context, {Playlist? playlist}) {
+    if (!_hasFavoriteSnapshot || !_ownsFavoriteContext(context)) return false;
+    if (!_sameFavoriteContext(_favoriteSnapshotContext, context)) return false;
+    if (playlist == null) return true;
+    if (!canEditPlaylist(playlist)) return false;
+    final cachedPlaylist = _favoriteSnapshotPlaylist ?? _favoritePlaylist;
+    return cachedPlaylist != null &&
+        _sameEditablePlaylist(playlist, cachedPlaylist, context!.userid);
   }
 
-  /// 和红心按钮使用同一个酷狗歌单，读取完所有分页后按收藏时间倒序。
-  Future<List<Song>> likedSongs({Playlist? playlist}) async {
-    final scope = _favoriteScope(_account.session);
-    if (scope == null) throw const KugouFailure('请先登录酷狗账号。');
-    final songs = await _favoriteCommands.synchronized(() async {
-      _requireFavoriteScope(scope);
-      final api = _readyApi;
-      final liked = playlist ?? await _readLikedPlaylist(api, scope);
-      if (!canEditPlaylist(liked)) throw const KugouFailure('账号已变化，请重试。');
-      return _refreshFavoriteSongs(api, liked, scope);
-    });
+  bool _canShareFavoriteLoad(
+    _PendingFavoriteLoad pending,
+    _FavoriteContext context, {
+    Playlist? playlist,
+  }) {
+    if (!_sameFavoriteContext(pending.context, context)) return false;
+    final pendingPlaylist = pending.playlist;
+    if (playlist == null) {
+      return pendingPlaylist == null || pendingPlaylist.isDefault;
+    }
+    if (pendingPlaylist != null) {
+      return _sameEditablePlaylist(pendingPlaylist, playlist, context.userid);
+    }
+    return playlist.isDefault;
+  }
+
+  static List<Song> _orderLikedSongs(List<Song> songs) {
     final ordered = songs.indexed.toList()..sort((left, right) {
       final (leftIndex, leftSong) = left;
       final (rightIndex, rightSong) = right;
@@ -520,134 +921,553 @@ class MusicLibrary extends ChangeNotifier {
       // 同一秒或缺少时间时，按云歌单返回的加入顺序倒排。
       return byTime != 0 ? byTime : rightIndex.compareTo(leftIndex);
     });
-    return [for (final (_, song) in ordered) song];
+    return List<Song>.unmodifiable([for (final (_, song) in ordered) song]);
   }
 
-  /// 同一账号的多个红心共用收藏状态和一次后台读取。
-  Future<void> loadFavorites() async {
-    final owner = _favoriteScope(_account.session);
-    if (owner == null || _disposed || _favoriteCacheFresh) return;
-    final existing = _favoritesLoad;
-    if (existing != null) return existing;
-    final pending = _favoriteCommands.synchronized(() async {
-      try {
-        if (_ownsFavorites(owner) && _favoriteCacheFresh) return;
-        final api = _readyApi;
-        final liked = await _readLikedPlaylist(api, owner);
-        await _refreshFavoriteSongs(api, liked, owner);
-      } on Exception {
-        // 读取失败时仍可按红心重试，写入会先核对服务端歌单。
+  static Iterable<String> _songKeys(Song song) sync* {
+    yield song.id.toUpperCase();
+    if (song.albumAudioId > 0) yield 'album-audio:${song.albumAudioId}';
+  }
+
+  static bool _matchesFavoriteKeys(Song song, Set<String> keys) =>
+      keys.contains(song.id.toUpperCase()) ||
+      (song.albumAudioId > 0 && keys.contains('album-audio:${song.albumAudioId}'));
+
+  bool isFavorite(Song song) {
+    final context = _currentFavoriteContext();
+    if (context == null ||
+        _favoriteSongs.isEmpty ||
+        !_sameFavoriteContext(_favoriteSnapshotContext, context)) {
+      return false;
+    }
+    // 热点查询：列表每行都会检查，直接查表避免构造 sync* 迭代器。
+    if (_favoriteSongs.containsKey(song.id.toUpperCase())) return true;
+    return song.albumAudioId > 0 &&
+        _favoriteSongs.containsKey('album-audio:${song.albumAudioId}');
+  }
+
+  bool favoriteBusy(Song song) {
+    if (_favoriteBusyKeys.isEmpty) return false;
+    final context = _currentFavoriteContext();
+    if (context == null) return false;
+    if (_favoriteBusyKeys.containsKey((context, song.id.toUpperCase()))) return true;
+    return song.albumAudioId > 0 &&
+        _favoriteBusyKeys.containsKey((context, 'album-audio:${song.albumAudioId}'));
+  }
+
+  /// 收集歌曲自身键及当前缓存中已关联的全部别名键，确保同歌多入口同步更新。
+  Set<String> _favoriteAliasKeys(Song song, {Song? stored}) {
+    final keys = <String>{
+      ..._songKeys(song),
+      if (stored != null) ..._songKeys(stored),
+    };
+    if (_favoriteSongs.isEmpty) return keys;
+    final entries = <Song>{
+      for (final key in keys) ?_favoriteSongs[key],
+    };
+    for (final entry in entries) {
+      keys.addAll(_songKeys(entry));
+      if (_favoriteAliases[entry] case final aliases?) {
+        keys.addAll(aliases);
       }
+    }
+    return keys;
+  }
+
+  void _notifyFavoriteKeys(Iterable<String> keys) {
+    if (_disposed || _favoriteListeners.isEmpty) return;
+    VoidCallback? single;
+    Set<VoidCallback>? targets;
+    for (final key in keys) {
+      final entry = _favoriteListeners[key];
+      if (entry == null) continue;
+      if (entry is Set<VoidCallback>) {
+        if (entry.isEmpty) continue;
+        targets ??= <VoidCallback>{?single};
+        targets.addAll(entry);
+      } else {
+        final callback = entry as VoidCallback;
+        if (targets != null) {
+          targets.add(callback);
+        } else if (single == null) {
+          single = callback;
+        } else if (single != callback) {
+          targets = <VoidCallback>{single, callback};
+        }
+      }
+    }
+    if (targets != null) {
+      for (final listener in targets.toList(growable: false)) {
+        if (_disposed) break;
+        listener();
+      }
+    } else if (single != null && !_disposed) {
+      single();
+    }
+  }
+
+  Future<Playlist> _readLikedPlaylist(KugouMusicApi api, _FavoriteContext context) async {
+    _requireFavoriteContext(context);
+    if (_favoritePlaylist case final cached? when canEditPlaylist(cached)) return cached;
+    final playlists = await api.userPlaylists(pageSize: 200);
+    _requireFavoriteContext(context);
+    final liked = likedPlaylist(playlists);
+    if (liked == null) throw const KugouFailure('没有找到「我喜欢」歌单。');
+    return _favoritePlaylist = liked;
+  }
+
+  Future<List<Song>> _startFavoriteLoad(
+    _FavoriteContext context, {
+    Playlist? playlist,
+    required bool skipIfFresh,
+  }) async {
+    final pendingFuture = _favoriteCommands.synchronized(() async {
+      _requireFavoriteContext(context);
+      if (skipIfFresh &&
+          _hasValidFavoriteSnapshot(context, playlist: playlist) &&
+          _favoriteCacheFresh) {
+        return _favoriteOrderedSongs;
+      }
+      final api = _readyApi;
+      final liked = playlist ?? await _readLikedPlaylist(api, context);
+      _requireFavoriteContext(context);
+      if (!canEditPlaylist(liked)) throw const KugouFailure('账号已变化，请重试。');
+      return _refreshFavoriteSongs(api, liked, context);
     });
+    final pending = _PendingFavoriteLoad(
+      context: context,
+      playlist: playlist,
+      future: pendingFuture,
+    );
     _favoritesLoad = pending;
     try {
-      await pending;
+      return await pendingFuture;
     } finally {
       if (identical(_favoritesLoad, pending)) _favoritesLoad = null;
     }
   }
 
+  /// 和红心按钮使用同一个酷狗歌单，合并同范围在途读取；暖开新鲜窗口内直接返回有序快照。
+  Future<List<Song>> likedSongs({Playlist? playlist, bool forceRefresh = false}) async {
+    final context = _currentFavoriteContext();
+    if (context == null) throw const KugouFailure('请先登录酷狗账号。');
+    if (playlist != null && !canEditPlaylist(playlist)) {
+      throw const KugouFailure('账号已变化，请重试。');
+    }
+    if (_favoritesLoad case final existing?
+        when _canShareFavoriteLoad(existing, context, playlist: playlist)) {
+      final result = await existing.future;
+      _requireFavoriteContext(context);
+      final loadedPlaylist = _favoriteSnapshotPlaylist;
+      if (playlist == null ||
+          loadedPlaylist == null ||
+          _sameEditablePlaylist(playlist, loadedPlaylist, context.userid)) {
+        return result;
+      }
+    }
+    if (!forceRefresh &&
+        _hasValidFavoriteSnapshot(context, playlist: playlist) &&
+        _favoriteCacheFresh) {
+      return _favoriteOrderedSongs;
+    }
+    return _startFavoriteLoad(
+      context,
+      playlist: playlist,
+      skipIfFresh: !forceRefresh,
+    );
+  }
+
+  /// 同一账号的多个红心与「我喜欢」页面共用收藏状态和一次后台读取。
+  Future<void> loadFavorites() async {
+    final context = _currentFavoriteContext();
+    if (context == null ||
+        (_hasValidFavoriteSnapshot(context) && _favoriteCacheFresh)) {
+      return;
+    }
+    if (_favoritesLoad case final existing?
+        when _canShareFavoriteLoad(existing, context)) {
+      try {
+        await existing.future;
+      } on Exception {
+        // 读取失败时仍可按红心重试，写入会先核对服务端歌单。
+      }
+      return;
+    }
+    try {
+      await _startFavoriteLoad(context, skipIfFresh: true);
+    } on Exception {
+      // 读取失败时仍可按红心重试，写入会先核对服务端歌单。
+    }
+  }
+
   bool get _favoriteCacheFresh {
     final readAt = _favoritesReadAt;
-    return readAt != null && DateTime.now().difference(readAt) < _favoriteCacheDuration;
+    return readAt != null && _now().difference(readAt) < _favoriteCacheDuration;
   }
 
-  Future<List<Song>> _refreshFavoriteSongs(KugouMusicApi api, Playlist liked, (int, String) scope) async {
-    final songs = await _playlistPages(api, liked, favoriteScope: scope)
+  Future<List<Song>> _refreshFavoriteSongs(
+    KugouMusicApi api,
+    Playlist liked,
+    _FavoriteContext context,
+  ) async {
+    final songs = await _playlistPages(api, liked, favoriteContext: context)
         .expand((songs) => songs).toList();
-    _requireFavoriteScope(scope);
+    _requireFavoriteContext(context);
+    final ordered = _orderLikedSongs(songs);
     _favoritePlaylist = liked;
-    _favoriteOwner = scope;
+    _favoriteSnapshotPlaylist = liked;
+    _favoriteSnapshotContext = context;
+    _favoriteOwner = (context.userid, context.token);
+    _favoriteOrderedSongs = ordered;
+    _hasFavoriteSnapshot = true;
+    final previousKeys = _favoriteSongs.keys.toSet();
+    final nextSongs = <String, Song>{};
+    final nextAliases = Map<Song, Set<String>>.identity();
+    for (final song in ordered.reversed) {
+      for (final key in _songKeys(song)) {
+        final replaced = nextSongs[key];
+        if (replaced != null && !identical(replaced, song)) {
+          nextAliases[replaced]?.remove(key);
+        }
+        nextSongs[key] = song;
+        (nextAliases[song] ??= <String>{}).add(key);
+      }
+    }
+    final changedKeys = <String>{
+      for (final key in previousKeys)
+        if (!nextSongs.containsKey(key)) key,
+      for (final key in nextSongs.keys)
+        if (!previousKeys.contains(key)) key,
+    };
     _favoriteSongs
       ..clear()
-      ..addAll({
-        for (final song in songs.reversed)
-          for (final key in _songKeys(song)) key: song,
-      });
-    _favoritesReadAt = DateTime.now();
+      ..addAll(nextSongs);
+    _favoriteAliases
+      ..clear()
+      ..addAll(nextAliases);
+    _favoritesReadAt = _now();
+    _notifyFavoriteKeys(changedKeys);
+    _emitFavoriteListChange(
+      (revision) => FavoriteListChange.refreshed(
+        revision: revision,
+        snapshot: ordered,
+        playlist: liked,
+      ),
+    );
     notifyListeners();
-    return songs;
+    return ordered;
   }
 
-  Song? _cachedFavorite(Song song) =>
-      _songKeys(song).map((key) => _favoriteSongs[key]).nonNulls.firstOrNull;
+  /// 去除来源歌单携带的不可信 fileId，避免跨歌单收藏入库后被误当作目标歌单编号。
+  static Song _withoutTargetFileId(Song song) => song.fileId == 0
+      ? song
+      : Song(
+          hash: song.hash,
+          title: song.title,
+          albumAudioId: song.albumAudioId,
+          albumId: song.albumId,
+          albumName: song.albumName,
+          albumImage: song.albumImage,
+          singers: song.singers,
+          duration: song.duration,
+          hash320: song.hash320,
+          hashFlac: song.hashFlac,
+          privilege: song.privilege,
+          payType: song.payType,
+          fileId: 0,
+          collectedAt: song.collectedAt,
+        );
 
-  void _updateFavoriteSongs((int, String)? scope, Song song, bool liked, {Song? stored}) {
-    if (!_ownsFavorites(scope)) return;
-    _favoriteOwner = scope;
-    final keys = {..._songKeys(song), if (stored != null) ..._songKeys(stored)};
+  Song? _cachedFavorite(Song song) {
+    final byAlias = _songKeys(song).map((key) => _favoriteSongs[key]).nonNulls.firstOrNull;
+    if (byAlias == null) return null;
+    if (song.fileId > 0 && _hasFavoriteSnapshot) {
+      // 先按歌曲别名限定同曲候选，仅在同曲内以可信 fileId 区分重复副本，防止跨歌单编号撞号。
+      final keys = _favoriteAliasKeys(song, stored: byAlias);
+      final exact = _favoriteOrderedSongs
+          .where((item) => item.fileId == song.fileId && _matchesFavoriteKeys(item, keys))
+          .firstOrNull;
+      if (exact != null) return exact;
+    }
+    return byAlias;
+  }
+
+  void _indexFavoriteEntry(Song entry, Iterable<String> keys) {
+    final mergedKeys = <String>{...keys, ..._songKeys(entry)};
+    if (_favoriteAliases[entry] case final existingAliases?) {
+      mergedKeys.addAll(existingAliases);
+    }
+    final replacedEntries = <Song>{
+      for (final key in mergedKeys)
+        if (_favoriteSongs[key] case final old? when !identical(old, entry)) old,
+    };
+    for (final old in replacedEntries) {
+      if (_favoriteAliases.remove(old) case final oldAliases?) {
+        mergedKeys.addAll(oldAliases);
+      }
+    }
+    final aliases = _favoriteAliases[entry] ??= <String>{};
+    for (final key in mergedKeys) {
+      _favoriteSongs[key] = entry;
+      aliases.add(key);
+    }
+  }
+
+  void _updateFavoriteSongs(
+    _FavoriteContext? context,
+    Song song,
+    bool liked, {
+    Song? stored,
+  }) {
+    if (!_ownsFavoriteContext(context)) return;
+    _favoriteOwner = (context!.userid, context.token);
+    _favoriteSnapshotContext = context;
+    final keys = _favoriteAliasKeys(song, stored: stored);
+    Song? effectiveEntry;
     if (liked) {
-      final entry = stored ?? _cachedFavorite(song) ?? song;
-      for (final key in keys) {
-        _favoriteSongs[key] = entry;
+      final entry = stored ?? _cachedFavorite(song) ?? _withoutTargetFileId(song);
+      effectiveEntry = entry;
+      keys.addAll(_songKeys(entry));
+      _indexFavoriteEntry(entry, keys);
+      if (_hasFavoriteSnapshot &&
+          !_favoriteOrderedSongs.any((item) => _matchesFavoriteKeys(item, keys))) {
+        _favoriteOrderedSongs = List<Song>.unmodifiable([entry, ..._favoriteOrderedSongs]);
       }
     } else {
-      final entries = keys.map((key) => _favoriteSongs[key]).nonNulls.toSet();
-      _favoriteSongs.removeWhere((key, entry) => keys.contains(key) || entries.contains(entry));
+      final entries = <Song>{
+        for (final key in keys) ?_favoriteSongs[key],
+      };
+      for (final entry in entries) {
+        if (_favoriteAliases.remove(entry) case final aliases?) {
+          keys.addAll(aliases);
+        }
+      }
+      for (final key in keys) {
+        _favoriteSongs.remove(key);
+      }
+      if (_hasFavoriteSnapshot) {
+        // 仅采信已核对的目标歌单 fileId，禁止回退到入参可能携带的来源歌单编号。
+        final removedFileId = stored != null && stored.fileId > 0 ? stored.fileId : 0;
+        var removedOne = false;
+        final nextOrdered = <Song>[];
+        for (final item in _favoriteOrderedSongs) {
+          final match = removedFileId > 0
+              ? (!removedOne && item.fileId == removedFileId && _matchesFavoriteKeys(item, keys))
+              : _matchesFavoriteKeys(item, keys);
+          if (match) {
+            removedOne = true;
+            continue;
+          }
+          nextOrdered.add(item);
+        }
+        _favoriteOrderedSongs = List<Song>.unmodifiable(nextOrdered);
+        // 歌单若存在同曲目的其他 fileId 副本，保留别名索引指向剩余副本，保证再次取消时可继续删除。
+        final remaining = removedFileId > 0
+            ? _favoriteOrderedSongs.where((item) => _matchesFavoriteKeys(item, keys)).firstOrNull
+            : null;
+        if (remaining != null) {
+          _indexFavoriteEntry(remaining, _songKeys(remaining));
+        }
+      }
     }
+    _notifyFavoriteKeys(keys);
+    _emitFavoriteListChange(
+      (revision) => liked
+          ? FavoriteListChange.added(
+              revision: revision,
+              song: song,
+              stored: effectiveEntry,
+              aliasKeys: Set<String>.unmodifiable(keys),
+              snapshot: _hasFavoriteSnapshot ? _favoriteOrderedSongs : null,
+              playlist: _favoriteSnapshotPlaylist ?? _favoritePlaylist,
+            )
+          : FavoriteListChange.removed(
+              revision: revision,
+              song: song,
+              stored: stored,
+              aliasKeys: Set<String>.unmodifiable(keys),
+              snapshot: _hasFavoriteSnapshot ? _favoriteOrderedSongs : null,
+              playlist: _favoriteSnapshotPlaylist ?? _favoritePlaylist,
+            ),
+    );
     notifyListeners();
   }
 
   Future<bool> toggleFavorite(Song song, {bool? favorite}) async {
-    final scope = _favoriteScope(_account.session);
-    if (scope == null) throw const KugouFailure('请先登录酷狗账号。');
-    final key = (scope, song.id.toUpperCase());
-    final existing = _favoriteRequests[key];
-    if (existing != null) return existing;
+    final context = _currentFavoriteContext();
+    if (context == null) throw const KugouFailure('请先登录酷狗账号。');
+    final busyKeys = _favoriteAliasKeys(song);
+    for (final alias in busyKeys) {
+      if (_favoriteRequests[(context, alias)] case final existing?) return existing;
+    }
     final pending = _favoriteCommands.synchronized(() async {
       try {
-        return await _toggleFavorite(song, scope, favorite);
+        return await _toggleFavorite(song, context, favorite);
       } catch (_) {
-        if (_ownsFavorites(scope)) {
+        if (_ownsFavoriteContext(context)) {
           _favoritePlaylist = null;
           _favoritesReadAt = null;
         }
         rethrow;
       }
     });
-    _favoriteRequests[key] = pending;
-    if (!_disposed) notifyListeners();
+    for (final alias in busyKeys) {
+      final requestKey = (context, alias);
+      _favoriteRequests[requestKey] = pending;
+      _favoriteBusyKeys[requestKey] = (_favoriteBusyKeys[requestKey] ?? 0) + 1;
+    }
+    _notifyFavoriteKeys(busyKeys);
     try {
       return await pending;
     } finally {
-      _favoriteRequests.remove(key);
-      if (!_disposed) notifyListeners();
+      for (final alias in busyKeys) {
+        final requestKey = (context, alias);
+        if (identical(_favoriteRequests[requestKey], pending)) {
+          _favoriteRequests.remove(requestKey);
+        }
+        final count = (_favoriteBusyKeys[requestKey] ?? 0) - 1;
+        if (count <= 0) {
+          _favoriteBusyKeys.remove(requestKey);
+        } else {
+          _favoriteBusyKeys[requestKey] = count;
+        }
+      }
+      _notifyFavoriteKeys(busyKeys);
     }
   }
 
+  List<Song> _sameFavoriteSongCandidates(Song song) {
+    final byAlias = _songKeys(song).map((key) => _favoriteSongs[key]).nonNulls.firstOrNull;
+    if (byAlias == null) return const [];
+    final keys = _favoriteAliasKeys(song, stored: byAlias);
+    return [
+      for (final item in _favoriteOrderedSongs)
+        if (_matchesFavoriteKeys(item, keys)) item,
+    ];
+  }
+
   Future<void> _editLikedSong(Playlist list, Song song, {required bool add}) async {
-    final scope = _favoriteScope(_account.session);
-    if (scope == null) throw const KugouFailure('请先登录酷狗账号。');
+    final context = _currentFavoriteContext();
+    if (context == null) throw const KugouFailure('请先登录酷狗账号。');
     await _favoriteCommands.synchronized(() async {
-      _requireFavoriteScope(scope);
+      _requireFavoriteContext(context);
+      if (!canEditPlaylist(list)) throw const KugouFailure('账号已变化，请重试。');
+      final api = _readyApi;
       if (add) {
-        await _readyApi.addPlaylistSong(list, song);
-      } else {
-        await _readyApi.removePlaylistSong(list, song);
+        await api.addPlaylistSong(list, song);
+        _requireFavoriteContext(context);
+        _favoritePlaylist ??= list;
+        _favoriteSnapshotPlaylist ??= list;
+        // 写入接口不返回目标歌单中的新 fileId，入库时清零来源编号，待取消前再补读确认。
+        _updateFavoriteSongs(context, song, true, stored: _withoutTargetFileId(song));
+        return;
       }
-      _updateFavoriteSongs(scope, song, add);
+      var refreshed = false;
+      if (!_hasValidFavoriteSnapshot(context, playlist: list) || !_favoriteCacheFresh) {
+        await _refreshFavoriteSongs(api, list, context);
+        _requireFavoriteContext(context);
+        refreshed = true;
+      }
+      Song target;
+      if (song.fileId > 0) {
+        // 默认喜欢歌单直接移除针对指定副本：必须同时匹配当前账号、目标歌单、同曲别名与该正数 fileId。
+        var candidates = _sameFavoriteSongCandidates(song);
+        var exact = candidates.where((item) => item.fileId == song.fileId).firstOrNull;
+        if (exact == null && !refreshed && candidates.any((item) => item.fileId <= 0)) {
+          await _refreshFavoriteSongs(api, list, context);
+          _requireFavoriteContext(context);
+          candidates = _sameFavoriteSongCandidates(song);
+          exact = candidates.where((item) => item.fileId == song.fileId).firstOrNull;
+        }
+        if (exact == null) {
+          throw const KugouFailure('当前歌单条目已变化，请刷新后重试。');
+        }
+        target = exact;
+      } else {
+        // 清零后的本地条目编号未知：先补读核对，仅唯一确认有效云端 fileId 才允许删除，歧义或失败均零删除。
+        if (!refreshed) {
+          await _refreshFavoriteSongs(api, list, context);
+          _requireFavoriteContext(context);
+        }
+        final candidates = _sameFavoriteSongCandidates(song);
+        if (candidates.isEmpty) return;
+        if (candidates.length > 1) {
+          throw const KugouFailure('存在多个同曲副本，无法唯一确认待移除条目。');
+        }
+        final only = candidates.single;
+        if (only.fileId <= 0) {
+          throw const KugouFailure('无法确认云端曲目编号，请刷新后重试。');
+        }
+        target = only;
+      }
+      await api.removePlaylistSong(list, target);
+      _requireFavoriteContext(context);
+      _favoritePlaylist ??= list;
+      _favoriteSnapshotPlaylist ??= list;
+      _updateFavoriteSongs(context, song, false, stored: target);
     });
   }
 
-  Future<bool> _toggleFavorite(Song song, (int, String) scope, bool? favorite) async {
+  bool _hasStoredUnknownFavoriteFileId(
+    _FavoriteContext context,
+    Playlist liked,
+    Song song,
+  ) {
+    if (!_sameFavoriteContext(_favoriteSnapshotContext, context)) return false;
+    final cachedPlaylist = _favoriteSnapshotPlaylist ?? _favoritePlaylist;
+    if (cachedPlaylist != null &&
+        !_sameEditablePlaylist(liked, cachedPlaylist, context.userid)) {
+      return false;
+    }
+    final stored = _cachedFavorite(song);
+    if (stored != null && stored.fileId <= 0) return true;
+    if (!_hasFavoriteSnapshot) return false;
+    return _sameFavoriteSongCandidates(song).any((item) => item.fileId <= 0);
+  }
+
+  Future<bool> _toggleFavorite(Song song, _FavoriteContext context, bool? favorite) async {
+    _requireFavoriteContext(context);
     final api = _readyApi;
-    final liked = await _readLikedPlaylist(api, scope);
-    if (!_favoriteCacheFresh) await _refreshFavoriteSongs(api, liked, scope);
+    final liked = await _readLikedPlaylist(api, context);
+    // 刷新前记住当前账号与默认喜欢歌单中是否存有编号未知的本地记录，
+    // 让过期刷新、断网重试与常规补读共用一次刷新并在刷新后统一校验唯一同曲候选。
+    final storedUnknownBeforeRefresh = _hasStoredUnknownFavoriteFileId(context, liked, song);
+    var refreshed = false;
+    if (!_favoriteCacheFresh) {
+      await _refreshFavoriteSongs(api, liked, context);
+      _requireFavoriteContext(context);
+      refreshed = true;
+    }
     var existing = _cachedFavorite(song);
+    if (existing == null && storedUnknownBeforeRefresh && favorite != true) {
+      return false;
+    }
     if (existing != null && favorite != true) {
-      // 添加接口不返回云端 fileId，刚收藏的歌曲需要在取消前补读一次。
-      if (existing.fileId <= 0) {
-        await _refreshFavoriteSongs(api, liked, scope);
-        existing = _cachedFavorite(song);
+      // 添加接口不返回云端 fileId，当前已存目标编号未知而补读时，只有唯一同曲且编号确认才允许删除。
+      if (storedUnknownBeforeRefresh || existing.fileId <= 0) {
+        if (!refreshed) {
+          await _refreshFavoriteSongs(api, liked, context);
+          _requireFavoriteContext(context);
+        }
+        final candidates = _sameFavoriteSongCandidates(song);
+        if (candidates.isEmpty) return false;
+        if (candidates.length > 1) {
+          throw const KugouFailure('存在多个同曲副本，请刷新后重试。');
+        }
+        existing = candidates.single;
       }
-      if (existing != null) await api.removePlaylistSong(liked, existing);
-      _requireFavoriteScope(scope);
-      _updateFavoriteSongs(scope, song, false, stored: existing);
+      // 补读后仍无法确认有效 fileId 时拒绝发删除请求，防止发出错误删除。
+      if (existing.fileId <= 0) {
+        throw const KugouFailure('无法确认云端曲目编号，请刷新后重试。');
+      }
+      await api.removePlaylistSong(liked, existing);
+      _requireFavoriteContext(context);
+      _updateFavoriteSongs(context, song, false, stored: existing);
       return false;
     }
     if (existing != null) {
       // 显式收藏是幂等的，后台状态尚未读完时也不会误取消已收藏的歌曲。
-      _updateFavoriteSongs(scope, song, true, stored: existing);
+      _updateFavoriteSongs(context, song, true, stored: existing);
       return true;
     }
     if (favorite == false) {
@@ -657,10 +1477,11 @@ class MusicLibrary extends ChangeNotifier {
       (item) => item.playable && item.hash.toUpperCase() == song.hash.toUpperCase(),
     ).firstOrNull;
     if (target == null) throw const KugouFailure('歌曲缺少酷狗曲目编号。');
-    _requireFavoriteScope(scope);
+    _requireFavoriteContext(context);
     await api.addPlaylistSong(liked, target);
-    _requireFavoriteScope(scope);
-    _updateFavoriteSongs(scope, song, true, stored: target);
+    _requireFavoriteContext(context);
+    // 不继承来源歌单 fileId，避免后续取消时未补读就直接拿来源编号去删「我喜欢」。
+    _updateFavoriteSongs(context, song, true, stored: _withoutTargetFileId(target));
     return true;
   }
 
@@ -670,15 +1491,34 @@ class MusicLibrary extends ChangeNotifier {
   Future<List<Song>> dailyRecommend() async =>
       completeCovers(await api?.dailyRecommend(userid: _account.session?.userid ?? 0) ?? const []);
 
-  /// 歌单往往只有歌曲编号。一次查询一批缺图歌曲，并复用正在查询的编号。
-  Future<List<Song>> completeCovers(List<Song> songs) async {
+  /// 歌单往往只有歌曲编号。按有界并发分批查询缺图歌曲，并复用正在查询的编号。
+  Future<List<Song>> completeCovers(
+    List<Song> songs, {
+    bool Function()? isCurrent,
+  }) async {
+    final sourceContext = currentSourceContext();
+    bool stillCurrent() =>
+        !_disposed &&
+        isCurrent?.call() != false &&
+        currentSourceContext() == sourceContext;
+    if (!stillCurrent()) return songs;
     final missing = songs.where((song) => song.coverUrl().isEmpty).toList();
     if (missing.isEmpty) return songs;
-    final albums = await _loadCovers({for (final song in missing) song.albumId}, album: true);
-    final tracks = await _loadCovers({
-      for (final song in missing)
-        if (!albums.containsKey(song.albumId)) song.albumAudioId,
-    });
+    final albums = await _loadCovers(
+      {for (final song in missing) song.albumId},
+      album: true,
+      isCurrent: stillCurrent,
+    );
+    // 等待专辑封面期间如果队列已清空、切单、切号或对象已释放，停止再发歌曲封面回退请求。
+    if (!stillCurrent()) return songs;
+    final tracks = await _loadCovers(
+      {
+        for (final song in missing)
+          if (!albums.containsKey(song.albumId)) song.albumAudioId,
+      },
+      isCurrent: stillCurrent,
+    );
+    if (!stillCurrent()) return songs;
     if (albums.isEmpty && tracks.isEmpty) return songs;
     return [
       for (final song in songs)
@@ -700,31 +1540,75 @@ class MusicLibrary extends ChangeNotifier {
   String? _cachedCover(int albumId, int albumAudioId) =>
       _covers[(true, albumId)] ?? _covers[(false, albumAudioId)];
 
-  Future<Map<int, String>> _loadCovers(Set<int> ids, {bool album = false}) async {
+  Future<Map<int, String>> _loadCovers(
+    Set<int> ids, {
+    bool album = false,
+    bool Function()? isCurrent,
+  }) async {
     // 保留本次列表查到的封面，长歌单中前几批可能在查询结束前被缓存淘汰。
     final covers = <int, String>{for (final id in ids) id: ?_covers[(album, id)]};
     final source = api;
-    if (source == null) return covers;
+    if (source == null || _disposed || isCurrent?.call() == false) return covers;
     final waiting = <Future<Map<int, String>>>{
       for (final id in ids) ?_pendingCovers[(album, id)],
     };
-    final missing = ids.where((id) => id > 0 &&
-      !covers.containsKey(id) && !_pendingCovers.containsKey((album, id)),
-    ).toList();
+    final missing = <int>[
+      for (final id in ids)
+        if (id > 0 && !covers.containsKey(id) && !_pendingCovers.containsKey((album, id))) id,
+    ];
     const batchSize = 50;
-    for (var start = 0; start < missing.length; start += batchSize) {
-      final batch = missing.skip(start).take(batchSize).toList();
-      final request = _fetchCovers(source, batch, album: album);
-      for (final id in batch) {
-        _pendingCovers[(album, id)] = request;
-      }
-      waiting.add(request);
-    }
-    for (final batch in await Future.wait(waiting)) {
+    final batches = <List<int>>[
+      for (var start = 0; start < missing.length; start += batchSize)
+        missing.sublist(start, math.min(start + batchSize, missing.length)),
+    ];
+    void mergeResult(Map<int, String> batch) {
       for (final entry in batch.entries) {
         if (ids.contains(entry.key)) covers[entry.key] = entry.value;
       }
     }
+
+    var nextBatch = 0;
+    Future<void> runWorker() async {
+      while (nextBatch < batches.length) {
+        if (_disposed || isCurrent?.call() == false) return;
+        final rawBatch = batches[nextBatch++];
+        // 排队期间其他调用方可能已命中缓存或正在请求，按 ID 再次合流避免重复发包。
+        final pendingNow = <Future<Map<int, String>>>{};
+        final toFetch = <int>[];
+        for (final id in rawBatch) {
+          if (_covers[(album, id)] case final cached?) {
+            covers[id] = cached;
+          } else if (_pendingCovers[(album, id)] case final inflight?) {
+            pendingNow.add(inflight);
+          } else {
+            toFetch.add(id);
+          }
+        }
+        if (toFetch.isNotEmpty) {
+          final request = _fetchCovers(source, toFetch, album: album);
+          for (final id in toFetch) {
+            _pendingCovers[(album, id)] = request;
+          }
+          mergeResult(await request);
+        }
+        for (final inflight in pendingNow) {
+          if (_disposed || isCurrent?.call() == false) return;
+          mergeResult(await inflight);
+        }
+      }
+    }
+
+    final workerCount = math.min(_maxConcurrentCoverBatches, batches.length);
+    final tasks = <Future<void>>[
+      for (var i = 0; i < workerCount; i++) runWorker(),
+      if (waiting.isNotEmpty)
+        Future.wait(waiting).then((results) {
+          for (final batch in results) {
+            mergeResult(batch);
+          }
+        }),
+    ];
+    if (tasks.isNotEmpty) await Future.wait(tasks);
     return covers;
   }
 
@@ -763,20 +1647,7 @@ class MusicLibrary extends ChangeNotifier {
     Song song, {
     bool refresh = false,
     AudioQuality quality = AudioQuality.standard,
-  }) async {
-    final key = (song.id, song.albumAudioId, quality);
-    final cached = _urlCache[key];
-    if (!refresh && cached != null) return cached;
-    final api = this.api;
-    if (api == null) return null;
-    final owner = _favoriteScope(api.client.session);
-    final url = await api.songUrl(song, quality: quality);
-    if (url != null && !_disposed && owner == _favoriteScope(api.client.session)) {
-      if (_urlCache.length >= _cacheLimit) _urlCache.clear();
-      _urlCache[key] = url;
-    }
-    return url;
-  }
+  }) => _sourceResolver.songUrl(song, refresh: refresh, quality: quality);
 
   /// 把歌转换成播放队列里的条目。
   ///
@@ -785,321 +1656,49 @@ class MusicLibrary extends ChangeNotifier {
   Future<ResolvedTrack?> resolve(
     Song song, {
     AudioQuality quality = AudioQuality.standard,
-  }) async {
-    final url = await songUrl(song, quality: quality);
-    final track = Track(
-      id: song.id,
-      title: song.title,
-      source: url == null
-          // 占位地址：队列里仍保留条目（便于收藏/查看），但不会去播。
-          ? Uri.parse('https://kugou.invalid/${song.hash}')
-          : Uri.parse(url.url),
-      duration: song.duration,
-      artist: song.artist,
-      artUri: _songCover(song),
-      albumAudioId: song.albumAudioId,
-      albumId: song.albumId,
-      audioQuality: url?.quality,
-    );
-    return ResolvedTrack(track: track, song: song, url: url);
-  }
+  }) => _sourceResolver.resolve(song, quality: quality);
 
   /// 从最近播放重播，酷狗歌曲先用当前会话获取新的地址。
-  Future<PlaybackOutcome> replay(Track track, Playback player) async {
-    try {
-      if (track.isCloud) {
-        final session = _account.session;
-        if (session == null || !track.id.startsWith('cloud:${session.userid}:')) {
-          return const PlaybackOutcome.failed('请登录保存这首歌的酷狗账号。');
-        }
-        final seen = <String>{};
-        for (var page = 1; ; page++) {
-          if (!identical(_account.session, session)) break;
-          final rows = await cloudTracks(page);
-          final item = rows.where((row) => row.id == track.id).firstOrNull;
-          if (item != null) return await playCloud(item, player);
-          if (rows.length < 30 || !seen.add(rows.first.id)) break;
-        }
-        return const PlaybackOutcome.failed('没有找到这首云盘歌曲。');
-      }
-      final hash = track.kugouHash;
-      if (hash == null) {
-        if (track.source.scheme == 'file' && !await File.fromUri(track.source).exists()) {
-          return const PlaybackOutcome.failed('这首歌的本地文件已移动或删除。');
-        }
-        await player.playTracks([track]);
-        return const PlaybackOutcome.started();
-      }
-      if (_account.session == null) {
-        return const PlaybackOutcome.failed('请先登录酷狗账号后再播放。');
-      }
-
-      final song = await _findCatalogTrack(track, hash);
-      if (song == null) {
-        return const PlaybackOutcome.failed('找不到这条历史记录对应的酷狗歌曲。');
-      }
-      final url = await songUrl(
-        song,
-        refresh: true,
-        quality: player.preferredQuality.value,
-      );
-      if (url == null) return const PlaybackOutcome.unavailable();
-      await player.playTracks([
-        track.copyWith(
-          source: Uri.parse(url.url),
-          artUri: _coverUri(song.albumImage),
-          albumAudioId: song.albumAudioId,
-          albumId: song.albumId,
-          audioQuality: url.quality,
-        ),
-      ]);
-      return const PlaybackOutcome.started();
-    } on KugouFailure catch (error) {
-      return PlaybackOutcome.failed(error.message);
-    } catch (_) {
-      return const PlaybackOutcome.failed('无法重播这首歌，请检查文件或链接。');
-    }
-  }
-
-  Future<Song?> _findCatalogTrack(Track track, String hash) async {
-    if (track.albumAudioId > 0) {
-      return Song(
-        hash: hash,
-        title: track.title,
-        albumAudioId: track.albumAudioId,
-        albumId: track.albumId,
-      );
-    }
-    return findSongByHash(title: track.title, hash: hash);
-  }
+  Future<PlaybackOutcome> replay(Track track, Playback player) =>
+      _sourceResolver.replay(track, player);
 
   /// 队列中的临时地址打不开时，用当前账号为同一个歌曲版本重新取址。
-  Future<Track?> refreshQueuedTrack(Track track, AudioQuality preferredQuality) async {
-    final session = _account.session;
-    if (session == null || _disposed) return null;
-    if (track.isCloud) {
-      if (!track.id.startsWith('cloud:${session.userid}:')) return null;
-      final seen = <String>{};
-      for (var page = 1; ; page++) {
-        if (_disposed || !identical(_account.session, session)) return null;
-        final rows = await cloudTracks(page);
-        final item = rows.where((row) => row.id == track.id).firstOrNull;
-        if (item != null) {
-          final address = await _readyApi.cloudAddress(item);
-          if (_disposed || !identical(_account.session, session)) return null;
-          return track.copyWith(source: address);
-        }
-        if (rows.length < 30 || !seen.add(rows.first.id)) break;
-      }
-      return null;
-    }
-    final hash = track.kugouHash;
-    if (hash == null) return null;
-    final song = await _findCatalogTrack(track, hash);
-    if (song == null || _disposed || !identical(_account.session, session)) return null;
-    final url = await songUrl(
-      song,
-      refresh: true,
-      quality: track.audioQuality ?? preferredQuality,
-    );
-    if (url == null || _disposed || !identical(_account.session, session)) return null;
-    return track.copyWith(
-      source: Uri.parse(url.url),
-      albumAudioId: song.albumAudioId,
-      albumId: song.albumId,
-      audioQuality: url.quality,
-    );
-  }
+  Future<Track?> refreshQueuedTrack(Track track, AudioQuality preferredQuality) =>
+      _sourceResolver.refreshQueuedTrack(track, preferredQuality);
 
   /// 旧队列可能缺少专辑音频编号，按哈希找回同一个歌曲版本。
-  Future<Song?> findSongByHash({required String title, required String hash}) async {
-    final matches = await search(title);
-    return matches.where(
-      (item) => item.playable && item.hash.toUpperCase() == hash.toUpperCase(),
-    ).firstOrNull;
-  }
+  Future<Song?> findSongByHash({required String title, required String hash}) =>
+      _sourceResolver.findSongByHash(title: title, hash: hash);
 
   /// 保存首选音质，并在当前歌曲可切换时申请新地址。
-  Future<String?> changeQuality(Playback player, AudioQuality quality) async {
-    final selected = player.tracks.value.elementAtOrNull(player.index);
-    final hash = selected?.kugouHash;
-    try {
-      await player.setPreferredQuality(quality);
-      if (selected == null || hash == null) return null;
-      if (_account.session == null) return '请先登录酷狗账号后再切换歌曲音质。';
-      final song = await _findCatalogTrack(selected, hash);
-      if (song == null) return '当前歌曲缺少切换音质所需的编号。';
-      final url = await songUrl(song, refresh: true, quality: quality);
-      if (url == null) return '酷狗未返回可切换的播放地址。';
-      if (player.preferredQuality.value != quality) return null;
-      final replaced = await player.replaceCurrentSource(
-        selected, Uri.parse(url.url), url.quality,
-      );
-      if (replaced && url.quality != quality) {
-        return '酷狗返回了${url.quality.label}音质。';
-      }
-      return null;
-    } on KugouFailure catch (error) {
-      return error.message;
-    } catch (_) {
-      return '无法切换播放音质，请重试。';
-    }
-  }
+  Future<String?> changeQuality(Playback player, AudioQuality quality) =>
+      _playbackCommands.changeQuality(player, quality);
 
   /// 先确认音源可播，再追加到队尾。已在队列中的歌曲无需重新取地址。
-  Future<bool> addSongToQueue(Song song, Playback player) async {
-    if (player.tracks.value.any((track) => track.id == song.id)) return false;
-    final resolved = await resolve(song, quality: player.preferredQuality.value);
-    if (resolved == null || resolved.blocked) {
-      throw const KugouFailure('酷狗暂未返回可播放的地址，请稍后重试。');
-    }
-    return player.addTracks([resolved.track]);
-  }
+  Future<bool> addSongToQueue(Song song, Playback player) =>
+      _playbackCommands.addSongToQueue(song, player);
 
   /// 播放单曲：先取地址，再交给播放器。
-  Future<PlaybackOutcome> playSong(Song song, Playback player, {bool resumeCurrent = false}) async {
-    try {
-      final resolved = await resolve(song, quality: player.preferredQuality.value);
-      if (resolved == null || resolved.blocked) {
-        return const PlaybackOutcome.unavailable();
-      }
-      await player.playTracks([resolved.track], resumeCurrent: resumeCurrent);
-      return const PlaybackOutcome.started();
-    } on KugouFailure catch (error) {
-      return PlaybackOutcome.failed(error.message);
-    } catch (_) {
-      return PlaybackOutcome.failed('无法获取播放地址，请稍后重试。');
-    }
-  }
+  Future<PlaybackOutcome> playSong(
+    Song song,
+    Playback player, {
+    bool resumeCurrent = false,
+  }) => _playbackCommands.playSong(song, player, resumeCurrent: resumeCurrent);
 
   /// 找到第一首可播歌曲就替换队列，其余音源按歌单顺序分批追加。
-  Future<PlaybackOutcome> playAll(List<Song> songs, Playback player, {bool privateFm = false}) async {
-    if (songs.isEmpty) return const PlaybackOutcome.unavailable();
-    final account = _favoriteScope(_account.session);
-    final notice = Completer<String?>();
-    bool isCurrent() => !_disposed && _favoriteScope(_account.session) == account;
-    final batches = StreamIterator(_playbackBatches(
-      songs, player.preferredQuality.value, isCurrent, notice,
-    ));
-    var started = false;
-    try {
-      final owner = account?.$1;
-      final first = songs.first;
-      final seen = {for (final song in songs) song.id};
-      started = await player.replaceTracks(
-        batches.moveNext().then((ready) => ready ? batches.current : const <Track>[]),
-        preview: MediaItem(
-          id: first.id, title: first.title, artist: first.artist, artUri: _songCover(first),
-        ),
-        isCurrent: isCurrent,
-        remaining: batches,
-        loadMore: privateFm && owner != null ? () => _moreFmTracks(player, owner, seen) : null,
-      );
-      if (!started) return const PlaybackOutcome.unavailable();
-      return PlaybackOutcome.started(followUpNotice: notice.future);
-    } on KugouFailure catch (error) {
-      return PlaybackOutcome.failed(error.message);
-    } catch (_) {
-      return PlaybackOutcome.failed('无法获取播放地址，请稍后重试。');
-    } finally {
-      if (!started) unawaited(batches.cancel());
-    }
-  }
+  Future<PlaybackOutcome> playAll(
+    List<Song> songs,
+    Playback player, {
+    bool privateFm = false,
+  }) => _playlistPlayback.playAll(songs, player, privateFm: privateFm);
 
-  Stream<List<Track>> _playbackBatches(
-    List<Song> songs, AudioQuality quality, bool Function() isCurrent, Completer<String?> notice,
-  ) async* {
-    final batch = <Track>[];
-    final queuedIds = <String>{};
-    var foundFirst = false;
-    var blocked = 0;
-    Object? firstError;
-    final requests = _orderedRequests(songs, _playbackBatchSize, (song) async {
-      try {
-        final item = await resolve(song, quality: quality);
-        final track = item == null || item.blocked ? null : item.track;
-        return (track, null);
-      } catch (error) {
-        return (null, error);
-      }
-    }, isCurrent);
-    try {
-      await for (final (track, error) in requests) {
-        if (track == null) {
-          firstError ??= error;
-          blocked++;
-          continue;
-        }
-        if (!queuedIds.add(track.id)) continue;
-        if (!foundFirst) {
-          // 首曲单独交给播放器，队尾取址尚未完成时也能开播。
-          foundFirst = true;
-          yield [track];
-        } else {
-          batch.add(track);
-          if (batch.length == _playbackBatchSize) {
-            yield List.of(batch);
-            batch.clear();
-          }
-        }
-      }
-      if (!isCurrent()) return;
-      if (!foundFirst && firstError != null) throw firstError;
-      if (batch.isNotEmpty) yield batch;
-      if (isCurrent()) notice.complete(PlaybackOutcome.partial(blocked).notice);
-    } finally {
-      if (!notice.isCompleted) notice.complete(null);
-    }
-  }
-
-  /// 固定数量的请求同时执行，消费结果时仍按原始顺序。
+  /// 固定数量的请求同时执行，消费结果时仍按原始顺序（与歌单批量点播共用）。
   Stream<R> _orderedRequests<T, R>(
-    Iterable<T> items, int concurrency, Future<R> Function(T) request, bool Function() isCurrent,
-  ) async* {
-    final inputs = items.iterator;
-    final pending = Queue<Future<R Function()>>();
-    void enqueue() {
-      if (!isCurrent() || !inputs.moveNext()) return;
-      final input = inputs.current;
-      // 后面的请求可能先失败，立即接住错误，轮到这条结果时再向调用方报告。
-      pending.add(Future.sync(() => request(input)).then(
-        (value) => () => value,
-        onError: (Object error, StackTrace stack) => () => Error.throwWithStackTrace(error, stack),
-      ));
-    }
-
-    for (var slot = 0; slot < concurrency; slot++) {
-      enqueue();
-    }
-    while (pending.isNotEmpty && isCurrent()) {
-      final result = await pending.removeFirst();
-      if (!isCurrent()) return;
-      enqueue();
-      yield result();
-    }
-  }
-
-  Future<List<Track>> _moreFmTracks(Playback player, int owner, Set<String> seen) async {
-    // 续播属于播放队列，离开发现页后仍能接续，也不会读到其他账号的推荐。
-    bool isCurrent() => !_disposed && _account.session?.userid == owner;
-    for (var batch = 0; batch < 3 && isCurrent(); batch++) {
-      final songs = await personalFmSongs(excludeIds: {
-        ...seen, for (final track in player.tracks.value) track.id,
-      });
-      if (songs.isEmpty || !isCurrent()) break;
-      final quality = player.preferredQuality.value;
-      final requests = _orderedRequests(songs, _playbackBatchSize,
-          (song) => resolve(song, quality: quality), isCurrent);
-      final tracks = <Track>[];
-      await for (final item in requests) {
-        if (item != null && !item.blocked) tracks.add(item.track);
-      }
-      if (!isCurrent()) break;
-      seen.addAll(songs.map((song) => song.id));
-      if (tracks.isNotEmpty) return tracks;
-    }
-    return const [];
-  }
+    Iterable<T> items,
+    int concurrency,
+    Future<R> Function(T) request,
+    bool Function() isCurrent,
+  ) => orderedRequests(items, concurrency, request, isCurrent);
 
   /// 已经加入队列的 [Track] 对应哪首歌，用于显示歌词。
   Future<List<LyricVersion>> lyricVersions(Song song) async =>
@@ -1194,3 +1793,97 @@ class PlaybackOutcome {
 }
 
 enum PlaybackStateKind { started, unavailable, failed }
+
+enum FavoriteListChangeKind { added, removed, refreshed, reset }
+
+/// 收藏列表结构事件：携带明确增删或最新快照，供「我喜欢」页原位更新并保持滚动锚点。
+class FavoriteListChange {
+  const FavoriteListChange._({
+    required this.kind,
+    required this.revision,
+    this.song,
+    this.stored,
+    this.aliasKeys = const {},
+    this.snapshot,
+    this.playlist,
+  });
+
+  const FavoriteListChange.added({
+    required int revision,
+    required Song song,
+    Song? stored,
+    Set<String> aliasKeys = const {},
+    List<Song>? snapshot,
+    Playlist? playlist,
+  }) : this._(
+         kind: FavoriteListChangeKind.added,
+         revision: revision,
+         song: song,
+         stored: stored,
+         aliasKeys: aliasKeys,
+         snapshot: snapshot,
+         playlist: playlist,
+       );
+
+  const FavoriteListChange.removed({
+    required int revision,
+    required Song song,
+    Song? stored,
+    Set<String> aliasKeys = const {},
+    List<Song>? snapshot,
+    Playlist? playlist,
+  }) : this._(
+         kind: FavoriteListChangeKind.removed,
+         revision: revision,
+         song: song,
+         stored: stored,
+         aliasKeys: aliasKeys,
+         snapshot: snapshot,
+         playlist: playlist,
+       );
+
+  const FavoriteListChange.refreshed({
+    required int revision,
+    required List<Song> snapshot,
+    Playlist? playlist,
+  }) : this._(
+         kind: FavoriteListChangeKind.refreshed,
+         revision: revision,
+         snapshot: snapshot,
+         playlist: playlist,
+       );
+
+  const FavoriteListChange.reset({required int revision})
+    : this._(kind: FavoriteListChangeKind.reset, revision: revision);
+
+  final FavoriteListChangeKind kind;
+  final int revision;
+  final Song? song;
+  final Song? stored;
+  final Set<String> aliasKeys;
+  final List<Song>? snapshot;
+  final Playlist? playlist;
+}
+
+typedef _FavoriteContext = ({
+  int userid,
+  String token,
+  KugouClient? client,
+  int generation,
+});
+
+class _PendingFavoriteLoad {
+  const _PendingFavoriteLoad({
+    required this.context,
+    required this.playlist,
+    required this.future,
+  });
+
+  final _FavoriteContext context;
+  final Playlist? playlist;
+  final Future<List<Song>> future;
+}
+
+class _SignalNotifier extends ChangeNotifier {
+  void emit() => notifyListeners();
+}

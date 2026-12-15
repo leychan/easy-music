@@ -154,14 +154,20 @@ extension KugouCatalogApi on KugouMusicApi {
     return _tracks(_catalogData(json, '读取免费听'), 'list');
   }
 
-  Future<List<Song>> personalFmSongs({Set<String> excludeIds = const {}}) async {
+  Future<List<Song>> personalFmSongs({
+    Set<String> excludeIds = const {},
+    bool Function()? isCurrent,
+  }) async {
     final session = client.session;
     if (session == null) throw const KugouFailure('请先登录酷狗账号。');
     final songs = <Song>[];
-    final ids = {...excludeIds};
-    // 接口可能只返回一小批推荐，最多补两批，并保留已经收到的顺序。
+    // 历史排重集合只读查询，仅记录本批新增 ID，避免翻页时复制数千条旧 ID。
+    final addedIds = <String>{};
+    // 私人 FM 接口没有页码，每次连续请求三页，按返回顺序去重。
     for (var batch = 0; batch < 3; batch++) {
-      if (client.session?.token != session.token) break;
+      if (client.session?.token != session.token || isCurrent?.call() == false) {
+        break;
+      }
       List<Song> recommendations;
       try {
         recommendations = await _personalFmBatch(session);
@@ -169,10 +175,14 @@ extension KugouCatalogApi on KugouMusicApi {
         if (songs.isEmpty) rethrow;
         break;
       }
+      if (client.session?.token != session.token || isCurrent?.call() == false) {
+        break;
+      }
       for (final song in recommendations) {
-        if (!song.playable || !ids.add(song.id)) continue;
+        if (!song.playable || excludeIds.contains(song.id) || !addedIds.add(song.id)) {
+          continue;
+        }
         songs.add(song);
-        if (songs.length == 10) return songs;
       }
     }
     return songs;

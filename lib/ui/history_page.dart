@@ -1,8 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../music/music_library.dart';
+import '../music/song.dart' show resolveThumbnailCoverUrl;
 import '../player/playback.dart';
 import '../player/track.dart';
+import 'compact_icon_button.dart';
 import 'cover.dart';
 import 'music_toast.dart';
 import 'now_playing.dart';
@@ -67,6 +69,20 @@ class _HistoryPageState extends State<HistoryPage> {
             if (entries.isEmpty) {
               return const Center(child: Text('还没有播放记录。'));
             }
+            final theme = Theme.of(context);
+            final colors = theme.colorScheme;
+            final density = theme.visualDensity.baseSizeAdjustment;
+            final desktop = theme.platform == TargetPlatform.linux;
+            final dpr = MediaQuery.devicePixelRatioOf(context);
+            final coverCacheWidth = (44 * dpr).ceil();
+            final titleStyle = theme.textTheme.bodyLarge;
+            final subtitleStyle = theme.textTheme.bodyMedium?.copyWith(
+              color: colors.onSurfaceVariant,
+            );
+            final actionColor = colors.onSurfaceVariant;
+            final disabledActionColor = colors.onSurface.withValues(alpha: 0.38);
+            final placeholderColor = colors.surfaceContainerHighest;
+            final minHeight = 64.0 + density.dy;
             return ListView.builder(
               addAutomaticKeepAlives: false,
               padding: DesktopPageScope.bodyPadding(context, const EdgeInsets.fromLTRB(12, 4, 12, 16)),
@@ -83,34 +99,136 @@ class _HistoryPageState extends State<HistoryPage> {
                 final artist = track.artist.isNotEmpty
                     ? track.artist
                     : (track.isLocal ? '本地文件' : '在线音乐');
-                return ListTile(
+                return _HistoryTrackRow(
                   key: ValueKey(track.id),
-                  leading: Cover.thumbnail(url: track.artUri?.toString() ?? '', size: 44),
-                  title: Text(
-                    track.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  subtitle: Text(
-                    '$artist · $date $time',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
+                  title: track.title,
+                  subtitle: '$artist · $date $time',
+                  coverUrl: resolveThumbnailCoverUrl(track.artUri?.toString() ?? '', 150),
+                  playing: playing,
+                  desktop: desktop,
+                  minHeight: minHeight,
+                  coverCacheWidth: coverCacheWidth,
+                  titleStyle: titleStyle,
+                  subtitleStyle: subtitleStyle,
+                  actionColor: actionColor,
+                  disabledActionColor: disabledActionColor,
+                  placeholderColor: placeholderColor,
                   onTap: _pendingId == null ? () => _replay(track) : null,
-                  trailing: playing
-                      ? const SizedBox.square(
-                          dimension: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : IconButton(
-                          tooltip: '从最近播放移除',
-                          icon: const Icon(Icons.close_rounded),
-                          onPressed: () => _remove(track),
-                        ),
+                  onRemove: () => _remove(track),
                 );
               },
             );
           },
+        ),
+      ),
+    );
+  }
+}
+
+class _HistoryTrackRow extends StatelessWidget {
+  const _HistoryTrackRow({
+    super.key,
+    required this.title,
+    required this.subtitle,
+    required this.coverUrl,
+    required this.playing,
+    required this.desktop,
+    required this.minHeight,
+    required this.coverCacheWidth,
+    required this.titleStyle,
+    required this.subtitleStyle,
+    required this.actionColor,
+    required this.disabledActionColor,
+    required this.placeholderColor,
+    required this.onTap,
+    required this.onRemove,
+  });
+
+  final String title;
+  final String subtitle;
+  final String coverUrl;
+  final bool playing;
+  final bool desktop;
+  final double minHeight;
+  final int coverCacheWidth;
+  final TextStyle? titleStyle;
+  final TextStyle? subtitleStyle;
+  final Color actionColor;
+  final Color disabledActionColor;
+  final Color placeholderColor;
+  final VoidCallback? onTap;
+  final VoidCallback onRemove;
+
+  static const _radius = BorderRadius.all(Radius.circular(12));
+  static const _padding = EdgeInsets.symmetric(horizontal: 12, vertical: 8);
+
+  @override
+  Widget build(BuildContext context) {
+    // 用轻量自定义行替代 ListTile 与标准 IconButton，保留动态行高、键盘焦点与独立移除按钮。
+    return InkWell(
+      borderRadius: _radius,
+      onTap: onTap,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(minHeight: minHeight),
+        child: Padding(
+          padding: _padding,
+          child: Row(
+            children: [
+              Cover.thumbnail(
+                url: coverUrl,
+                size: 44,
+                radius: 8,
+                urlResolved: true,
+                cacheWidth: coverCacheWidth,
+                placeholderColor: placeholderColor,
+                placeholderIconColor: actionColor,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: titleStyle,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: subtitleStyle,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 4),
+              if (playing)
+                const SizedBox.square(
+                  dimension: 40,
+                  child: Center(
+                    child: SizedBox.square(
+                      dimension: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  ),
+                )
+              else
+                CompactIconButton(
+                  tooltip: '从最近播放移除',
+                  color: actionColor,
+                  disabledColor: disabledActionColor,
+                  omitTouchTooltip: true,
+                  desktop: desktop,
+                  icon: const Icon(Icons.close_rounded),
+                  onPressed: onRemove,
+                ),
+            ],
+          ),
         ),
       ),
     );

@@ -101,21 +101,21 @@ void main() {
     expect(last.hasMore, isFalse);
   });
 
-  test('私人 FM 首批够用时只发一批，补批后也最多保留十首', () async {
-    for (final firstBatchSize in [5, 12]) {
-      final api = apiFor((request) {
-        expect(request.url.path, '/v2/personal_recommend');
-        expect(request.headers['x-router'], 'persnfm.service.kugou.com');
-        return requests.length == 1
-            ? fmBatch(Iterable<int>.generate(firstBatchSize, (i) => i + 1))
-            : fmBatch([6, 7, 8, 9, 10]);
-      });
-      api.client.session = cloudSession;
-      expect((await api.personalFmSongs()).map((song) => song.albumAudioId),
-        List.generate(10, (index) => index + 1),
-      );
-      expect(requests, hasLength(firstBatchSize == 5 ? 2 : 1));
-    }
+  test('私人 FM 每次连续请求三页，续批排除已有歌曲并保持顺序', () async {
+    final api = apiFor((request) {
+      expect(request.url.path, '/v2/personal_recommend');
+      expect(request.headers['x-router'], 'persnfm.service.kugou.com');
+      final start = (requests.length - 1) * 5 + 1;
+      return fmBatch([if (start > 1) start - 1, for (var i = 0; i < 5; i++) start + i]);
+    });
+    api.client.session = cloudSession;
+    final first = await api.personalFmSongs();
+    expect(requests, hasLength(3));
+    expect(first.map((song) => song.albumAudioId), List.generate(15, (i) => i + 1));
+
+    final more = await api.personalFmSongs(excludeIds: {for (final song in first) song.id});
+    expect(requests, hasLength(6));
+    expect(more.map((song) => song.albumAudioId), List.generate(15, (i) => i + 16));
   });
 
   test('私人 FM 重复或不足时按推荐顺序保留唯一歌曲，最多请求三批', () async {

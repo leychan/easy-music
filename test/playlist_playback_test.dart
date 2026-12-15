@@ -69,7 +69,12 @@ void main() {
   );
 
   Finder button(Song song, String tooltip) => find.descendant(
-    of: row(song), matching: find.byTooltip(tooltip),
+    of: row(song),
+    matching: find.byWidgetPredicate(
+      (widget) =>
+          (widget is Tooltip && widget.message == tooltip) ||
+          (widget is Semantics && widget.properties.label == tooltip),
+    ),
   );
 
   Finder activeGlass(Song song) => find.ancestor(
@@ -1483,7 +1488,10 @@ class _TestLibrary extends MusicLibrary {
   Future<List<Playlist>> recommendedPlaylists({int category = 0, bool refresh = false}) async => nextPlaylists ?? const [];
 
   @override
-  Future<List<Song>> completeCovers(List<Song> songs) async => songs;
+  Future<List<Song>> completeCovers(
+    List<Song> songs, {
+    bool Function()? isCurrent,
+  }) async => songs;
 
   @override
   Future<SongUrl?> songUrl(
@@ -1504,7 +1512,11 @@ class _TestPlayer extends Playback {
   _TestPlayer(super.store, {super.audioCache});
 
   @override
-  Future<bool> addTracks(List<Track> items) async {
+  Future<bool> addTracks(
+    List<Track> items, {
+    bool Function()? isCurrent,
+  }) async {
+    if (isCurrent?.call() == false) return false;
     final before = tracks.value;
     final ids = before.map((track) => track.id).toSet();
     final added = items.where((track) => ids.add(track.id)).toList();
@@ -1513,10 +1525,16 @@ class _TestPlayer extends Playback {
   }
 
   @override
-  Future<void> playTracks(List<Track> items, {bool resumeCurrent = false}) async {
+  Future<bool> playTracks(
+    List<Track> items, {
+    bool resumeCurrent = false,
+    bool Function()? isCurrent,
+  }) async {
+    if (items.isEmpty || isCurrent?.call() == false) return false;
     final existing = {for (final track in tracks.value) track.id: track};
     existing.addEntries(items.map((track) => MapEntry(track.id, track)));
     _publishTracks(existing.values.toList(), items.first.id);
+    return true;
   }
 
   @override
@@ -1526,10 +1544,12 @@ class _TestPlayer extends Playback {
     bool Function()? isCurrent,
     StreamIterator<List<Track>>? remaining,
     Future<List<Track>> Function()? loadMore,
+    void Function(int queueEpoch)? onCommitted,
   }) async {
     final ready = await items;
     if (ready.isEmpty || isCurrent?.call() == false) return false;
     _publishTracks(ready, ready.first.id);
+    onCommitted?.call(queueEpoch);
     if (remaining != null) unawaited(_appendRemaining(remaining));
     return true;
   }

@@ -6,9 +6,9 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../platform/platform.dart';
 import '../updates/app_update.dart';
 import 'app_dialog.dart';
-import 'external_actions.dart';
 import 'music_toast.dart';
 
 class UpdateCheckTile extends StatefulWidget {

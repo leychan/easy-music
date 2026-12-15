@@ -1,11 +1,15 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:audio_service/audio_service.dart';
+import 'package:easy_music/player/audio_quality.dart';
 import 'package:easy_music/player/playback.dart';
 import 'package:easy_music/player/session_store.dart';
 import 'package:easy_music/player/track.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'support/fake_playback_engine.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -766,145 +770,680 @@ void main() {
     expect(player.playbackState.value.playing, isFalse);
     await player.clearQueue();
   });
-}
 
-/// 发送原生播放器的就绪和结束事件，测试实际的续播和队列逻辑。
-class _NativePlayer {
-  _NativePlayer({
-    bool reportFirstTrackWhileLoading = false,
-    bool Function(Uri)? failLoad,
-    int? failSeekAt,
-  }) {
-    Completer<Map<String, Object>>? failedSeek;
-    _messenger.setMockMethodCallHandler(_main, (call) async {
-      if (call.method == 'disposePlayer') {
-        failedSeek?.complete({});
-        failedSeek = null;
-      }
-      if (call.method == 'init') {
-        _id = (call.arguments as Map)['id'] as String;
-        final methods = MethodChannel('${_main.name}.$_id');
-        final events = MethodChannel('$_eventPrefix.$_id');
-        final data = MethodChannel('com.ryanheise.just_audio.data.$_id');
-        _messenger.setMockMethodCallHandler(events, (_) async => null);
-        _messenger.setMockMethodCallHandler(data, (_) async => null);
-        _messenger.setMockMethodCallHandler(methods, (call) async {
-          if (call.method == 'setVolume') {
-            final level = (call.arguments as Map)['volume'] as double;
-            volumeWrites.add(level);
-            volumes.add(level);
-          }
-          if (call.method == 'load') {
-            final args = call.arguments as Map;
-            final index = args['initialIndex'] as int? ?? 0;
-            loadedIndices.add(index);
-            if (failLoad != null) {
-              final source = ((args['audioSource'] as Map)['children'] as List)[index] as Map;
-              if (failLoad(Uri.parse(source['uri'] as String))) {
-                await emit(index: index, loading: true);
-                await emit(index: index, errorCode: 0);
-                throw PlatformException(code: '0', message: 'Source error');
-              }
-            }
-            if (reportFirstTrackWhileLoading) await emit(index: 0, loading: true);
-            await emit(
-              index: index,
-              position: reportFirstTrackWhileLoading
-                  ? Duration(microseconds: args['initialPosition'] as int? ?? 0)
-                  : Duration.zero,
-            );
-            return {'duration': 1000000};
-          }
-          if (call.method == 'seek') {
-            final index = (call.arguments as Map)['index'] as int? ?? 0;
-            if (index == failSeekAt) {
-              final pending = failedSeek = Completer<Map<String, Object>>();
-              await emit(index: index, loading: true);
-              await emit(index: index, errorCode: 0);
-              return pending.future;
-            }
-            await emit(index: index);
-          }
-          if (call.method == 'concatenatingRemoveRange') {
-            removals++;
-            final args = call.arguments as Map;
-            final start = args['startIndex'] as int;
-            final end = args['endIndex'] as int;
-            if (end <= _currentIndex) {
-              await emit(index: _currentIndex - (end - start), position: _currentPosition);
-            }
-          }
-          if (call.method == 'concatenatingInsertAll') {
-            final args = call.arguments as Map;
-            final at = args['index'] as int;
-            final count = (args['children'] as List).length;
-            if (at <= _currentIndex && count > 0) {
-              await emit(index: _currentIndex + count, position: _currentPosition);
-            }
-          }
-          if (call.method == 'concatenatingMove') {
-            final args = call.arguments as Map;
-            final from = args['currentIndex'] as int;
-            final to = args['newIndex'] as int;
-            var next = _currentIndex;
-            if (_currentIndex == from) {
-              next = to;
-            } else if (from < _currentIndex && to >= _currentIndex) {
-              next = _currentIndex - 1;
-            } else if (from > _currentIndex && to <= _currentIndex) {
-              next = _currentIndex + 1;
-            }
-            if (next != _currentIndex) {
-              await emit(index: next, position: _currentPosition);
-            }
-          }
-          if (call.method == 'stop') stops++;
-          return <String, Object>{};
-        });
-        return null;
-      }
-      return <String, Object>{};
-    });
-    addTearDown(() => _messenger.setMockMethodCallHandler(_main, null));
-    addTearDown(volumes.close);
-  }
-
-  static const _main = MethodChannel('com.ryanheise.just_audio.methods');
-  static const _eventPrefix = 'com.ryanheise.just_audio.events';
-  final volumes = StreamController<double>.broadcast();
-  final volumeWrites = <double>[];
-  final loadedIndices = <int>[];
-  int removals = 0;
-  int stops = 0;
-  int _currentIndex = 0;
-  Duration _currentPosition = Duration.zero;
-  final _messenger =
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-  late String _id;
-
-  Future<void> emit({
-    required int index,
-    bool completed = false,
-    bool loading = false,
-    int? errorCode,
-    Duration position = Duration.zero,
-    Duration buffered = const Duration(seconds: 1),
-    Duration duration = const Duration(seconds: 1),
-  }) async {
-    _currentIndex = index;
-    _currentPosition = completed ? duration : position;
-    await _messenger.handlePlatformMessage(
-      '$_eventPrefix.$_id',
-      const StandardMethodCodec().encodeSuccessEnvelope({
-        'processingState': completed ? 4 : (loading ? 1 : (errorCode == null ? 3 : 0)),
-        'currentIndex': index,
-        'updateTime': DateTime.now().millisecondsSinceEpoch,
-        'updatePosition': completed ? duration.inMicroseconds : position.inMicroseconds,
-        'bufferedPosition': buffered.inMicroseconds,
-        'duration': duration.inMicroseconds,
-        if (errorCode != null) ...{'errorCode': errorCode, 'errorMessage': 'Source error'},
-      }),
-      null,
+  test('播放队列原生修改失败时回滚内存队列、引擎索引、随机顺序与播放状态', () async {
+    var failMove = false;
+    var failRemove = false;
+    var failInsert = false;
+    final native = _NativePlayer(
+      failMethod: (call) =>
+          (failMove && call.method == 'concatenatingMove') ||
+          (failRemove && call.method == 'concatenatingRemoveRange') ||
+          (failInsert && call.method == 'concatenatingInsertAll'),
     );
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final player = Playback(store);
+    addTearDown(player.clearQueue);
+
+    final initial = ['a', 'b', 'c'].map(track).toList();
+    await player.replaceTracks(initial);
+    await player.skipToQueueItem(1);
+    await player.playbackState.firstWhere(
+      (state) => state.queueIndex == 1 && state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    await native.emit(index: 1, position: const Duration(milliseconds: 350));
+
+    // moveTrack 原生失败回滚
+    final loadsBeforeMove = native.loadedIndices.length;
+    failMove = true;
+    await expectLater(player.moveTrack('a', 'c'), throwsA(isA<PlatformException>()));
+    failMove = false;
+    await player.playbackState.firstWhere(
+      (state) =>
+          native.loadedIndices.length > loadsBeforeMove &&
+          state.queueIndex == 1 &&
+          state.playing &&
+          state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    expect(player.tracks.value.map((item) => item.id), ['a', 'b', 'c']);
+    expect(player.queue.value.map((item) => item.id), ['a', 'b', 'c']);
+    expect(store.read().tracks.map((item) => item.id), ['a', 'b', 'c']);
+    expect(player.index, 1);
+
+    // remove 非当前曲目原生失败回滚
+    final loadsBeforeRemove = native.loadedIndices.length;
+    failRemove = true;
+    await expectLater(player.remove(initial.last), throwsA(isA<PlatformException>()));
+    failRemove = false;
+    await player.playbackState.firstWhere(
+      (state) =>
+          native.loadedIndices.length > loadsBeforeRemove &&
+          state.queueIndex == 1 &&
+          state.playing &&
+          state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    expect(player.tracks.value.map((item) => item.id), ['a', 'b', 'c']);
+    expect(player.index, 1);
+
+    // 随机模式开启后 addTracks 原生失败回滚，保留原随机顺序记录
+    await player.setShuffleMode(AudioServiceShuffleMode.all);
+    final shuffledIds = player.tracks.value.map((item) => item.id).toList();
+    final savedOriginalOrder = store.readOriginalQueueOrder();
+    final loadsBeforeInsert = native.loadedIndices.length;
+    failInsert = true;
+    await expectLater(player.addTracks([track('d')]), throwsA(isA<PlatformException>()));
+    failInsert = false;
+    await player.playbackState.firstWhere(
+      (state) =>
+          native.loadedIndices.length > loadsBeforeInsert &&
+          state.playing &&
+          state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    expect(player.tracks.value.map((item) => item.id), shuffledIds);
+    expect(store.readOriginalQueueOrder(), savedOriginalOrder);
+    expect(player.playbackState.value.shuffleMode, AudioServiceShuffleMode.all);
+
+    // 关闭随机模式时原生失败回滚，保持随机模式和顺序记录
+    final loadsBeforeUnshuffle = native.loadedIndices.length;
+    failRemove = true;
+    await expectLater(
+      player.setShuffleMode(AudioServiceShuffleMode.none),
+      throwsA(isA<PlatformException>()),
+    );
+    failRemove = false;
+    await player.playbackState.firstWhere(
+      (state) =>
+          native.loadedIndices.length > loadsBeforeUnshuffle &&
+          state.playing &&
+          state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    expect(player.tracks.value.map((item) => item.id), shuffledIds);
+    expect(player.playbackState.value.shuffleMode, AudioServiceShuffleMode.all);
+  });
+
+  test('replaceTracks 与 replaceCurrentSource 原生更新失败时回滚旧队列、旧音源与循环模式', () async {
+    var failVolumeOnce = false;
+    var failNewSource = false;
+    final brokenUri = Uri.parse('https://example.org/broken.mp3');
+    final native = _NativePlayer(
+      failMethod: (call) {
+        if (failVolumeOnce && call.method == 'setVolume') {
+          failVolumeOnce = false;
+          return true;
+        }
+        return false;
+      },
+      failLoad: (uri) => failNewSource && uri == brokenUri,
+    );
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final player = Playback(store);
+    addTearDown(player.clearQueue);
+
+    final keep = track('keep');
+    await player.replaceTracks([keep]);
+    await player.playbackState.firstWhere(
+      (state) => state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    await player.setFadeMilliseconds(20);
+    await player.setRepeatMode(AudioServiceRepeatMode.all);
+    expect(player.playbackState.value.repeatMode, AudioServiceRepeatMode.all);
+
+    // replaceTracks 内部原生调用失败后，回滚旧队列与循环模式并恢复播放。
+    final loadsBeforeReplace = native.loadedIndices.length;
+    failVolumeOnce = true;
+    await expectLater(
+      player.replaceTracks(
+        [track('broken')],
+        loadMore: () async => const [],
+      ),
+      throwsA(isA<PlatformException>()),
+    );
+    await player.playbackState.firstWhere(
+      (state) =>
+          native.loadedIndices.length > loadsBeforeReplace &&
+          state.playing &&
+          state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    expect(player.tracks.value.map((item) => item.id), ['keep']);
+    expect(player.playbackState.value.repeatMode, AudioServiceRepeatMode.all);
+    expect(store.read().tracks.map((item) => item.id), ['keep']);
+
+    // replaceCurrentSource 预加载新音源失败时，回滚回旧音源。
+    await player.setFadeMilliseconds(0);
+    failNewSource = true;
+    await expectLater(
+      player.replaceCurrentSource(keep, brokenUri, AudioQuality.high),
+      throwsA(isA<Exception>()),
+    );
+    failNewSource = false;
+    expect(player.tracks.value.single.source, keep.source);
+    expect(store.read().tracks.single.source, keep.source);
+  });
+
+  test('状态发布严格按 tracks -> queue -> 位置 -> mediaItem -> playbackState 顺序，且队列更新期间屏蔽中间事件', () async {
+    late _NativePlayer native;
+    var injectMidEvent = false;
+    native = _NativePlayer(
+      beforeMethod: (call) async {
+        if (injectMidEvent && call.method == 'concatenatingMove') {
+          injectMidEvent = false;
+          // 模拟 _updatingQueue 期间引擎发出的中间错误索引与进度（随后再恢复真实索引供 move 计算）。
+          await native.emit(index: 0, position: const Duration(milliseconds: 999));
+          await native.emit(index: 1, position: const Duration(milliseconds: 300));
+        }
+      },
+    );
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final player = Playback(store);
+    addTearDown(player.clearQueue);
+
+    await player.replaceTracks(['a', 'b', 'c'].map(track).toList());
+    await player.skipToQueueItem(1);
+    await player.playbackState.firstWhere(
+      (state) => state.queueIndex == 1 && state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    await native.emit(index: 1, position: const Duration(milliseconds: 300));
+
+    final order = <String>[];
+    final seenMediaIds = <String?>[];
+    final positions = <Duration>[];
+    var positionWhenMediaFired = const Duration(seconds: 99);
+    var positionWhenStateFired = const Duration(seconds: 99);
+    var mediaIdWhenStateFired = '';
+    void onTracks() => order.add('tracks');
+    player.tracks.addListener(onTracks);
+    final queueSub = player.queue.skip(1).listen((items) {
+      expect(player.tracks.value.map((t) => t.id), items.map((m) => m.id));
+      order.add('queue');
+    });
+    final posSub = player.positionStream.skip(1).listen((pos) {
+      positions.add(pos);
+      if (pos == const Duration(milliseconds: 999)) {
+        order.add('leaked-position');
+      } else {
+        order.add('position');
+      }
+    });
+    final mediaSub = player.mediaItem.skip(1).listen((item) {
+      seenMediaIds.add(item?.id);
+      positionWhenMediaFired = player.position;
+      order.add('mediaItem');
+    });
+    final stateSub = player.playbackState.skip(1).listen((_) {
+      positionWhenStateFired = player.position;
+      mediaIdWhenStateFired = player.mediaItem.value?.id ?? '';
+      order.add('playbackState');
+    });
+    addTearDown(() {
+      player.tracks.removeListener(onTracks);
+      queueSub.cancel();
+      posSub.cancel();
+      mediaSub.cancel();
+      stateSub.cancel();
+    });
+
+    // 在 moveTrack 期间注入中间原生事件，验证更新屏蔽不泄露，并触发完整队列发布。
+    injectMidEvent = true;
+    await player.moveTrack('c', 'a');
+    await Future<void>.delayed(Duration.zero);
+    expect(order, isNot(contains('leaked-position')));
+    expect(seenMediaIds, isNot(contains('a')));
+
+    // 验证 replaceTracks 触发完整五段回调相对顺序：tracks -> queue -> position -> mediaItem -> playbackState。
+    order.clear();
+    positions.clear();
+    await player.replaceTracks([track('fresh-1'), track('fresh-2')]);
+    await Future<void>.delayed(Duration.zero);
+    final iTracks = order.indexOf('tracks');
+    final iQueue = order.indexOf('queue');
+    final iPosition = order.indexOf('position');
+    final iMedia = order.indexOf('mediaItem');
+    final iState = order.indexOf('playbackState');
+    expect(iTracks, greaterThanOrEqualTo(0));
+    expect(iQueue, greaterThan(iTracks));
+    expect(iPosition, greaterThan(iQueue));
+    expect(iMedia, greaterThan(iPosition));
+    expect(iState, greaterThan(iMedia));
+    expect(positionWhenMediaFired, lessThan(const Duration(milliseconds: 50)));
+    expect(positionWhenStateFired, lessThan(const Duration(milliseconds: 50)));
+    expect(mediaIdWhenStateFired, 'fresh-1');
+    expect(positions, contains(Duration.zero));
+  });
+
+  test('后台分轨快照跨切歌与同曲 seek 同步保存竞争均不覆盖新进度，且 revision 保护持久层', () async {
+    final directory = Directory.systemTemp.createTempSync('easy-music-race-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final store = SessionStore('${directory.path}/player.sqlite3');
+    addTearDown(store.close);
+
+    Completer<void>? snapshotStarted;
+    Completer<Map<Object?, Object?>>? snapshotResult;
+    var defaultSnapshotPositionMs = 15000;
+    final stemChannel = FakeStemChannel(
+      onSnapshot: () {
+        final started = snapshotStarted;
+        final result = snapshotResult;
+        if (started != null && result != null && !started.isCompleted) {
+          started.complete();
+          return result.future;
+        }
+        return Future.value({
+          'id': 1,
+          'state': 3,
+          'playing': true,
+          'position': defaultSnapshotPositionMs,
+          'duration': 60000,
+          'buffered': 60000,
+          'outputLatencyMs': 80,
+          'karaoke': false,
+        });
+      },
+    );
+
+    final callbacks = <Duration, void Function(Timer)>{};
+    await runZoned(() async {
+      final native = _NativePlayer();
+      final player = Playback(store, isAndroid: true);
+      addTearDown(player.clearQueue);
+      await player.restore();
+
+      final local1 = Track(id: 'local-1', title: '一', source: Uri.file('/tmp/one.mp3'));
+      final local2 = Track(id: 'local-2', title: '二', source: Uri.file('/tmp/two.mp3'));
+      await player.replaceTracks([local1, local2]);
+      await player.playbackState.firstWhere(
+        (state) => state.queueIndex == 0 && state.playing && state.processingState == AudioProcessingState.ready,
+      ).timeout(const Duration(seconds: 2));
+
+      await player.enableStemMix(local1);
+      expect(player.stemMixer?.active, isTrue);
+
+      // 场景 1：同曲后台快照挂起 -> 同曲 seek 同步保存 -> 释放旧快照，验证 Playback 与持久化不被旧值覆盖。
+      player.setPlaybackUiVisible(false);
+      const backgroundInterval = Duration(seconds: 45);
+      expect(player.progressSaveInterval, backgroundInterval);
+      snapshotStarted = Completer<void>();
+      snapshotResult = Completer<Map<Object?, Object?>>();
+      callbacks[backgroundInterval]!(Timer(Duration.zero, () {}));
+      await snapshotStarted!.future.timeout(const Duration(seconds: 2));
+
+      await player.seek(const Duration(seconds: 5));
+      expect(store.read().index, 0);
+      expect(store.read().position, const Duration(seconds: 5));
+
+      snapshotResult!.complete({
+        'id': 1,
+        'state': 3,
+        'playing': true,
+        'position': 42000,
+        'duration': 60000,
+        'buffered': 60000,
+        'outputLatencyMs': 80,
+        'karaoke': false,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(player.index, 0);
+      expect(player.position, lessThan(const Duration(seconds: 10)));
+      expect(store.read().index, 0);
+      expect(store.read().position, const Duration(seconds: 5));
+
+      // 后续正常定期保存（12s 与同步保存的 5s 相差 >= 5s）仍可成功写盘，证明内存 _lastSavedPosition 未被 42s 污染。
+      snapshotStarted = null;
+      snapshotResult = null;
+      defaultSnapshotPositionMs = 12000;
+      callbacks[backgroundInterval]!(Timer(Duration.zero, () {}));
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(store.read().index, 0);
+      expect(store.read().position, const Duration(seconds: 12));
+
+      // 场景 2：快照在途期间跨切歌到第二首并同步保存，迟到旧曲快照不得覆盖新曲进度。
+      snapshotStarted = Completer<void>();
+      snapshotResult = Completer<Map<Object?, Object?>>();
+      callbacks[backgroundInterval]!(Timer(Duration.zero, () {}));
+      await snapshotStarted!.future.timeout(const Duration(seconds: 2));
+
+      await player.skipToQueueItem(1);
+      await player.playbackState.firstWhere(
+        (state) => state.queueIndex == 1 && state.playing && state.processingState == AudioProcessingState.ready,
+      ).timeout(const Duration(seconds: 2));
+      expect(store.read().index, 1);
+
+      snapshotResult!.complete({
+        'id': 1,
+        'state': 3,
+        'playing': true,
+        'position': 42000,
+        'duration': 60000,
+        'buffered': 60000,
+        'outputLatencyMs': 80,
+        'karaoke': false,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(store.read().index, 1);
+      expect(store.read().position, lessThan(const Duration(seconds: 5)));
+
+      // 场景 3：同步保存与后台 Isolate 定期保存直接竞争，SessionStore revision 阻止旧写入覆盖。
+      await native.emit(index: 1, position: const Duration(seconds: 20));
+      final periodic = store.savePeriodicPosition(1, const Duration(seconds: 20));
+      store.savePosition(1, const Duration(seconds: 5));
+      await periodic;
+      expect(store.read().position, const Duration(seconds: 5));
+      expect(stemChannel.calls.any((call) => call.method == 'snapshot'), isTrue);
+    }, zoneSpecification: ZoneSpecification(
+      createPeriodicTimer: (self, parent, zone, period, callback) {
+        callbacks[period] = callback;
+        return parent.createPeriodicTimer(zone, period, (_) {});
+      },
+    ));
+  });
+
+  test('分轨交接失败回滚原声、准备期切歌丢弃、迟到完成只切一次及混音开关清缓存语义', () async {
+    var failHandoff = true;
+    var clearCalls = 0;
+    Completer<String>? pendingPrepare;
+    final stemChannel = FakeStemChannel(
+      onPrepare: (_) => pendingPrepare?.future ?? Future.value('/cache/stems.wav'),
+      onPrepareHandoff: (_) async {
+        if (failHandoff) {
+          throw PlatformException(code: 'handoff_failed', message: '分轨交接失败');
+        }
+        return {
+          'id': 2,
+          'state': 3,
+          'playing': false,
+          'position': 2100,
+          'duration': 60000,
+          'buffered': 60000,
+          'outputLatencyMs': 120,
+          'karaoke': false,
+        };
+      },
+      onClear: () async => clearCalls++,
+    );
+    final native = _NativePlayer();
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final player = Playback(store, isAndroid: true);
+    addTearDown(player.clearQueue);
+    await player.restore();
+
+    final local1 = Track(id: 'local-1', title: '一', source: Uri.file('/tmp/1.mp3'));
+    final local2 = Track(id: 'local-2', title: '二', source: Uri.file('/tmp/2.mp3'));
+    final local3 = Track(id: 'local-3', title: '三', source: Uri.file('/tmp/3.mp3'));
+    await player.replaceTracks([local1, local2, local3]);
+    await player.playbackState.firstWhere(
+      (state) => state.queueIndex == 0 && state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    await native.emit(
+      index: 0,
+      position: const Duration(seconds: 2),
+      duration: const Duration(seconds: 60),
+    );
+
+    // 1. 交接阶段 prepareHandoff 失败：关闭分轨并自动恢复原声继续播放。
+    await player.enableStemMix(local1);
+    expect(player.stemMixer?.active, isFalse);
+    expect(player.stemMixer?.preparation, isNull);
+    expect(player.message.value, '分轨交接失败');
+    await player.playbackState.firstWhere(
+      (state) => state.queueIndex == 0 && state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+
+    // 2. 锁外 prepare 期间切到第二首：迟到返回的分轨准备必须丢弃，不打断第二首。
+    failHandoff = false;
+    pendingPrepare = Completer<String>();
+    final staleEnable = player.enableStemMix(local1);
+    await Future<void>.delayed(Duration.zero);
+    await player.skipToQueueItem(1);
+    await player.playbackState.firstWhere(
+      (state) => state.queueIndex == 1 && state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    pendingPrepare.complete('/cache/stale.wav');
+    await staleEnable;
+    expect(player.stemMixer?.active, isFalse);
+    expect(player.index, 1);
+
+    // 3. 在第一首正常开启分轨，验证混音开关与清缓存语义：
+    //    disableStemMix 保留 active，mixEnabled 开启时 clearStemCache 不生效；关闭后再清缓存会先切回原声。
+    pendingPrepare = null;
+    await player.skipToQueueItem(0);
+    await player.playbackState.firstWhere(
+      (state) => state.queueIndex == 0 && state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    await player.enableStemMix(local1);
+    expect(player.stemMixer?.active, isTrue);
+    expect(player.stemMixer?.mixEnabled, isTrue);
+
+    await player.clearStemCache();
+    expect(clearCalls, 0);
+    expect(player.stemMixer?.active, isTrue);
+
+    await player.disableStemMix();
+    expect(player.stemMixer?.active, isTrue);
+    expect(player.stemMixer?.mixEnabled, isFalse);
+
+    await player.clearStemCache();
+    expect(clearCalls, 1);
+    expect(player.stemMixer?.active, isFalse);
+    expect(player.index, 0);
+
+    // 4. 运行时分轨报错切回原声并给出提示。
+    await player.enableStemMix(local1);
+    final errorStemId = player.stemMixer!.playbackId!;
+    await stemChannel.emit({'event': 'error', 'id': errorStemId});
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(player.stemMixer?.active, isFalse);
+    expect(player.message.value, '分轨播放中断，已切回原声。');
+
+    // 5. 分轨完成事件重复/迟到到达，只能切到下一首一次（0 -> 1，不能连跳到 2）。
+    await player.enableStemMix(local1);
+    final completedStemId = player.stemMixer!.playbackId!;
+    final completedPayload = {
+      'event': 'state',
+      'id': completedStemId,
+      'state': 4,
+      'playing': true,
+      'position': 60000,
+      'duration': 60000,
+      'buffered': 60000,
+      'outputLatencyMs': 120,
+      'karaoke': false,
+    };
+    await stemChannel.emit(completedPayload);
+    await stemChannel.emit(completedPayload);
+    await player.playbackState.firstWhere(
+      (state) => state.queueIndex == 1 && state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    // 切换完成后再到达迟到的旧分轨完成事件，依然忽略。
+    await stemChannel.emit(completedPayload);
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(player.index, 1);
+    expect(player.tracks.value[player.index].id, 'local-2');
+  });
+
+  test('退出前分轨 close 抛错时不置 _exitPrepared，后续普通 stop 仍生效且重试退出不死锁', () async {
+    var failCloseOnce = true;
+    FakeStemChannel(
+      onClose: () async {
+        if (failCloseOnce) {
+          failCloseOnce = false;
+          throw PlatformException(code: 'close_failed', message: '分轨关闭失败');
+        }
+        return {
+          'id': 1,
+          'state': 1,
+          'playing': false,
+          'position': 0,
+          'duration': 60000,
+          'buffered': 60000,
+          'outputLatencyMs': 120,
+          'karaoke': false,
+        };
+      },
+    );
+    _NativePlayer();
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final player = Playback(store, isAndroid: true);
+    await player.restore();
+
+    final local1 = Track(id: 'local-1', title: '一', source: Uri.file('/tmp/exit1.mp3'));
+    await player.replaceTracks([local1]);
+    await player.playbackState.firstWhere(
+      (state) => state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    await player.enableStemMix(local1);
+    expect(player.stemMixer?.active, isTrue);
+
+    var exitCalls = 0;
+    player.onExit = () async {
+      exitCalls++;
+      // 验证 onExit 在命令锁外运行，重入 stop() 与 shutdown() 不会死锁。
+      await player.stop();
+      await player.shutdown();
+    };
+
+    // 首次退出时分轨 close 抛错：onExit 不得调用，且 _exitPrepared 保持未置位。
+    await expectLater(
+      player.customAction('dev.easymusic.easy_music.EXIT'),
+      throwsA(isA<PlatformException>()),
+    );
+    expect(exitCalls, 0);
+    expect(player.isDisposed, isFalse);
+
+    // 后续普通 stop() 不得被永久跳过，应正常停播。
+    await player.stop();
+    expect(player.playbackState.value.playing, isFalse);
+
+    // 恢复播放后再次重试退出：成功停播并在无锁状态下执行 onExit。
+    await player.play();
+    await player.playbackState.firstWhere(
+      (state) => state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    await player
+        .customAction('dev.easymusic.easy_music.EXIT')
+        .timeout(const Duration(seconds: 2));
+    expect(exitCalls, 1);
+    expect(player.isDisposed, isTrue);
+  });
+
+  for (final (name, completeWithError) in [
+    ('锁外分轨 prepare 挂起时执行 shutdown，迟到成功返回安全释放且不再通知', false),
+    ('锁外分轨 prepare 挂起时执行 shutdown，迟到异常返回安全释放且不再通知', true),
+  ]) {
+    test(name, () async {
+      final prepareStarted = Completer<void>();
+      final pendingPrepare = Completer<String>();
+      final stemChannel = FakeStemChannel(
+        onPrepare: (_) {
+          if (!prepareStarted.isCompleted) prepareStarted.complete();
+          return pendingPrepare.future;
+        },
+      );
+      _NativePlayer();
+      final store = SessionStore(':memory:');
+      addTearDown(store.close);
+      final player = Playback(store, isAndroid: true);
+      await player.restore();
+
+      final local1 = Track(id: 'local-1', title: '一', source: Uri.file('/tmp/prep.mp3'));
+      await player.replaceTracks([local1]);
+      await player.playbackState.firstWhere(
+        (state) => state.playing && state.processingState == AudioProcessingState.ready,
+      ).timeout(const Duration(seconds: 2));
+
+      final mixer = player.stemMixer!;
+      var notificationsAfterDispose = 0;
+      mixer.addListener(() {
+        if (mixer.isDisposed) notificationsAfterDispose++;
+      });
+
+      final enabling = player.enableStemMix(local1);
+      await prepareStarted.future.timeout(const Duration(seconds: 2));
+      expect(mixer.preparation, isNotNull);
+
+      // prepare 尚在锁外挂起时真正退出：应先取消原生准备并清空 preparation，再销毁 mixer。
+      await player.shutdown();
+      expect(stemChannel.calls.any((call) => call.method == 'cancel'), isTrue);
+      expect(mixer.isDisposed, isTrue);
+      expect(mixer.preparation, isNull);
+
+      // 释放迟到的 prepare 结果或错误：finally 不得对已销毁的 mixer 触发 notifyListeners。
+      if (completeWithError) {
+        pendingPrepare.completeError(PlatformException(code: 'cancelled', message: '已取消'));
+      } else {
+        pendingPrepare.complete('/cache/late-stems.wav');
+      }
+      await enabling;
+      expect(notificationsAfterDispose, 0);
+      expect(mixer.active, isFalse);
+    });
   }
+
+  test('onExit 成功停播后未 shutdown，经 replaceTracks 或 skipToNext 恢复后再调 stop 仍生效且不破坏真正退出', () async {
+    _NativePlayer();
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final player = Playback(store);
+    await player.restore();
+    await player.replaceTracks([track('t1'), track('t2')]);
+    await player.playbackState.firstWhere(
+      (state) => state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+
+    var exitCalls = 0;
+    player.onExit = () async {
+      exitCalls++;
+    };
+
+    // 入口 1：EXIT 成功停播后未 shutdown，经 replaceTracks 恢复播放后普通 stop() 必须生效。
+    await player.customAction('dev.easymusic.easy_music.EXIT');
+    expect(exitCalls, 1);
+    expect(player.playbackState.value.playing, isFalse);
+
+    await player.replaceTracks([track('t3'), track('t4')]);
+    await player.playbackState.firstWhere(
+      (state) => state.queueIndex == 0 && state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    await player.stop();
+    expect(player.playbackState.value.playing, isFalse);
+    expect(player.playbackState.value.processingState, AudioProcessingState.idle);
+
+    // 入口 2：再次 EXIT 成功停播后未 shutdown，经 skipToNext 恢复播放后普通 stop() 必须生效。
+    await player.play();
+    await player.playbackState.firstWhere(
+      (state) => state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    await player.customAction('dev.easymusic.easy_music.EXIT');
+    expect(exitCalls, 2);
+    expect(player.playbackState.value.playing, isFalse);
+
+    await player.skipToNext();
+    await player.playbackState.firstWhere(
+      (state) => state.queueIndex == 1 && state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    await player.stop();
+    expect(player.playbackState.value.playing, isFalse);
+    expect(player.playbackState.value.processingState, AudioProcessingState.idle);
+
+    // 最终真正退出：onExit 内调用 stop() 与 shutdown() 仍正常完成，不被破坏。
+    await player.play();
+    await player.playbackState.firstWhere(
+      (state) => state.playing && state.processingState == AudioProcessingState.ready,
+    ).timeout(const Duration(seconds: 2));
+    player.onExit = () async {
+      exitCalls++;
+      await player.stop();
+      await player.shutdown();
+    };
+    await player
+        .customAction('dev.easymusic.easy_music.EXIT')
+        .timeout(const Duration(seconds: 2));
+    expect(exitCalls, 3);
+    expect(player.isDisposed, isTrue);
+  });
 }
+
+typedef _NativePlayer = FakeNativePlayer;

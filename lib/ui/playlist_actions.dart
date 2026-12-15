@@ -10,6 +10,7 @@ import 'app_dialog.dart';
 import 'diffuse_menu.dart';
 import 'music_toast.dart';
 import 'share_actions.dart';
+import 'song_tile.dart' show SongTileStyleScope;
 
 Future<bool> showPlaylistEditor(
   BuildContext context,
@@ -108,6 +109,7 @@ class SongMenu extends StatelessWidget {
     required this.onDetails,
     this.playlist,
     this.onChanged,
+    this.listVersion,
   });
   final Song song;
   final MusicLibrary library;
@@ -115,8 +117,22 @@ class SongMenu extends StatelessWidget {
   final VoidCallback onDetails;
   final Playlist? playlist;
   final VoidCallback? onChanged;
+  /// 可选的所属列表代次读取器；弹层返回时联合账号、歌单与条目编号核对，覆盖列表刷新与槽位复用。
+  final Object? Function()? listVersion;
+
+  Object _menuGuard() => (
+    library,
+    library.currentSourceContext(),
+    playlist?.id,
+    playlist?.listId,
+    listVersion?.call(),
+    song.hash.toUpperCase(),
+    song.albumAudioId,
+    song.fileId,
+  );
 
   Future<void> _handle(BuildContext context, _SongAction action) async {
+    if (!context.mounted) return;
     final notify = musicNoticeFor(context);
     try {
       switch (action) {
@@ -179,25 +195,33 @@ class SongMenu extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) => DiffuseMenuButton<_SongAction>(
-    tooltip: '歌曲操作',
-    compact: true,
-    onSelected: (action) => _handle(context, action),
-    itemBuilder: (_) => [
-      const DiffuseMenuItem(value: _SongAction.details, child: Text('歌曲详情')),
-      const DiffuseMenuItem(value: _SongAction.queue, child: Text('添加到队列')),
-      DiffuseMenuItem(
-        value: library.isFavorite(song) ? _SongAction.unfavorite : _SongAction.favorite,
-        enabled: !library.favoriteBusy(song),
-        child: Text(library.isFavorite(song) ? '取消收藏' : '收藏歌曲'),
-      ),
-      const DiffuseMenuItem(value: _SongAction.add, child: Text('添加到歌单')),
-      if (playlist case final list?
-          when library.canEditPlaylist(list) && song.fileId > 0)
-        const DiffuseMenuItem(value: _SongAction.remove, child: Text('从当前歌单移除')),
-      const DiffuseMenuItem(value: _SongAction.share, child: Text('分享歌曲')),
-      if (player.nfc.canWrite)
-        const DiffuseMenuItem(value: _SongAction.writeNfc, child: Text('写入 NFC 贴纸')),
-    ],
-  );
+  Widget build(BuildContext context) {
+    final style = SongTileStyleScope.maybeOf(context);
+    return DiffuseMenuButton<_SongAction>(
+      tooltip: '歌曲操作',
+      compact: true,
+      omitTouchTooltip: true,
+      desktop: style?.desktop,
+      color: style?.actionColor,
+      disabledColor: style?.disabledActionColor,
+      captureGuard: _menuGuard,
+      onSelected: (action) => _handle(context, action),
+      itemBuilder: (_) => [
+        const DiffuseMenuItem(value: _SongAction.details, child: Text('歌曲详情')),
+        const DiffuseMenuItem(value: _SongAction.queue, child: Text('添加到队列')),
+        DiffuseMenuItem(
+          value: library.isFavorite(song) ? _SongAction.unfavorite : _SongAction.favorite,
+          enabled: !library.favoriteBusy(song),
+          child: Text(library.isFavorite(song) ? '取消收藏' : '收藏歌曲'),
+        ),
+        const DiffuseMenuItem(value: _SongAction.add, child: Text('添加到歌单')),
+        if (playlist case final list?
+            when library.canEditPlaylist(list) && song.fileId > 0)
+          const DiffuseMenuItem(value: _SongAction.remove, child: Text('从当前歌单移除')),
+        const DiffuseMenuItem(value: _SongAction.share, child: Text('分享歌曲')),
+        if (player.nfc.canWrite)
+          const DiffuseMenuItem(value: _SongAction.writeNfc, child: Text('写入 NFC 贴纸')),
+      ],
+    );
+  }
 }

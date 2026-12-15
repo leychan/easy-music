@@ -11,6 +11,7 @@ import '../player/playback.dart';
 import 'cover.dart';
 import 'favorite_button.dart';
 import 'catalog_pages.dart';
+import 'list_row_state.dart';
 import 'now_playing.dart';
 import 'playlist_actions.dart';
 import 'player_controls.dart' show runPlayerAction;
@@ -70,7 +71,8 @@ class _SearchPageState extends State<SearchPage> {
   bool _searching = false;
   bool _loadingMore = false;
   bool _playingAll = false;
-  String? _pendingSongId;
+  late final TrackRowPlaybackCoordinator _playbackCoordinator =
+      TrackRowPlaybackCoordinator(widget.player);
   String? _error;
   String? _moreError;
 
@@ -106,7 +108,19 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   @override
+  void didUpdateWidget(covariant SearchPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.player, oldWidget.player)) {
+      _playbackCoordinator.updatePlayer(widget.player);
+    }
+    if (!identical(widget.library, oldWidget.library)) {
+      unawaited(widget.library.loadFavorites());
+    }
+  }
+
+  @override
   void dispose() {
+    _playbackCoordinator.dispose();
     _suggestDebounce?.cancel();
     widget.desktopSearch?.removeListener(_readDesktopSearch);
     _resultsScroll.dispose();
@@ -336,8 +350,8 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   Future<void> _play(Song song, {bool openPlayer = false}) async {
-    if (_pendingSongId != null) return;
-    setState(() => _pendingSongId = song.id);
+    if (_playbackCoordinator.pendingSongId != null) return;
+    _playbackCoordinator.setPendingSongId(song.id);
     try {
       await playFromList(
         context,
@@ -349,7 +363,7 @@ class _SearchPageState extends State<SearchPage> {
         openPlayer: openPlayer,
       );
     } finally {
-      if (mounted) setState(() => _pendingSongId = null);
+      if (mounted) _playbackCoordinator.setPendingSongId(null);
     }
   }
 
@@ -473,21 +487,12 @@ class _SearchPageState extends State<SearchPage> {
         else if (_resultGroups.isEmpty && !_hasMore)
           Expanded(child: _EmptySearchHint(history: widget.library.searchHistory, onPick: _submit))
         else
-          Expanded(
-            child: ListenableBuilder(
-              listenable: widget.library,
-              builder: (context, _) => StreamBuilder<TrackPlayback>(
-                stream: widget.player.trackPlaybackStream,
-                initialData: widget.player.trackPlayback,
-                builder: (context, snapshot) => _buildResults(context, snapshot.requireData),
-              ),
-            ),
-          ),
+          Expanded(child: _buildResults(context)),
       ],
     );
   }
 
-  Widget _buildResults(BuildContext context, TrackPlayback playback) {
+  Widget _buildResults(BuildContext context) {
     final overview = _type == null;
     var playGroup = _resultGroups.indexWhere(
       (group) => group.key == SearchType.song && group.value.any((hit) => hit.song != null),
@@ -543,33 +548,37 @@ class _SearchPageState extends State<SearchPage> {
             prototypeItem: SongTile.prototype,
             addAutomaticKeepAlives: false,
             itemCount: count,
-            itemBuilder: (context, index) => _resultTile(context, type, hits[index], index, playback),
+            itemBuilder: (context, index) => _resultTile(context, type, hits[index], index),
           )
         else
           SliverList.builder(
             addAutomaticKeepAlives: false,
             itemCount: count,
-            itemBuilder: (context, index) => _resultTile(context, type, hits[index], index, playback),
+            itemBuilder: (context, index) => _resultTile(context, type, hits[index], index),
           ),
       ]);
     }
     if (_loadingMore || _moreError != null) {
       sections.add(SliverToBoxAdapter(child: _buildLoadMoreStatus()));
     }
-    return Scrollbar(
-      controller: _resultsScroll,
-      child: CustomScrollView(
+    // 在搜索结果列表外层提供共享行样式作用域，避免歌曲行与红心/菜单在滚动时逐行查询 Theme 与 MediaQuery。
+    return SongTileStyleScope(
+      style: SongTileStyleData.of(context),
+      child: Scrollbar(
         controller: _resultsScroll,
-        scrollCacheExtent: const ScrollCacheExtent.pixels(500),
-        slivers: [
-          SliverPadding(
-            padding: pageScrollPadding(
-              context,
-              DesktopPageScope.bodyPadding(context, const EdgeInsets.fromLTRB(10, 4, 10, 16)),
+        child: CustomScrollView(
+          controller: _resultsScroll,
+          scrollCacheExtent: const ScrollCacheExtent.pixels(500),
+          slivers: [
+            SliverPadding(
+              padding: pageScrollPadding(
+                context,
+                DesktopPageScope.bodyPadding(context, const EdgeInsets.fromLTRB(10, 4, 10, 16)),
+              ),
+              sliver: SliverMainAxisGroup(slivers: sections),
             ),
-            sliver: SliverMainAxisGroup(slivers: sections),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -592,7 +601,7 @@ class _SearchPageState extends State<SearchPage> {
     ),
   );
 
-  Widget _resultTile(BuildContext context, SearchType type, CatalogHit hit, int index, TrackPlayback playback) {
+  Widget _resultTile(BuildContext context, SearchType type, CatalogHit hit, int index) {
     final song = hit.song;
     void open() => openCatalogHit(
       context, hit, type, widget.library, widget.player,
@@ -611,26 +620,30 @@ class _SearchPageState extends State<SearchPage> {
         onTap: open,
       );
     }
-    final selected = song.id == playback.trackId;
-    return SongTile(
-      song: song,
-      index: index + 1,
-      selected: selected,
-      loading: _pendingSongId == song.id,
-      onTap: () => _play(song, openPlayer: true),
-      onPlay: () => _play(song),
-      onPause: selected && playback.playing
-          ? () => runPlayerAction(context, () => widget.player.pauseTrack(song.id))
-          : null,
-      onLongPress: open,
+    return SongPlaybackRow(
+      coordinator: _playbackCoordinator,
+      trackId: song.id,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           FavoriteButton(
-            song: song, library: widget.library, compact: true, autoload: false, listen: false,
+            song: song, library: widget.library, compact: true, autoload: false,
           ),
           SongMenu(song: song, library: widget.library, player: widget.player, onDetails: open),
         ],
+      ),
+      builder: (context, playback, trailing) => SongTile(
+        song: song,
+        index: index + 1,
+        selected: playback.selected,
+        loading: playback.loading,
+        onTap: () => _play(song, openPlayer: true),
+        onPlay: () => _play(song),
+        onPause: playback.playing
+            ? () => runPlayerAction(context, () => widget.player.pauseTrack(song.id))
+            : null,
+        onLongPress: open,
+        trailing: trailing,
       ),
     );
   }
@@ -711,8 +724,19 @@ class PlaylistCard extends StatelessWidget {
           children: [
             AspectRatio(
               aspectRatio: 1,
-              child: Cover(
-                url: playlist.cover, radius: 12, icon: Icons.queue_music_rounded,
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  // 按卡片内边距后的实际正方形边长与屏幕 DPR 解码，避免大屏/小屏过度解码或强行放大。
+                  final side = constraints.biggest.shortestSide;
+                  final dpr = MediaQuery.devicePixelRatioOf(context);
+                  final cacheWidth = side.isFinite && side > 0 ? (side * dpr).ceil() : null;
+                  return Cover(
+                    url: playlist.cover,
+                    radius: 12,
+                    icon: Icons.queue_music_rounded,
+                    cacheWidth: cacheWidth,
+                  );
+                },
               ),
             ),
             const SizedBox(height: 8),

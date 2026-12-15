@@ -1,3 +1,4 @@
+import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:material_ui/material_ui.dart';
 
 import '../music/song.dart' show resolveCoverUrl;
@@ -5,7 +6,7 @@ import 'cover_image.dart';
 
 /// 网络封面。加载失败或没有地址时退回一个图标占位，
 /// 避免列表里出现空白的方块。
-class Cover extends StatelessWidget {
+class Cover extends StatefulWidget {
   const Cover({
     super.key,
     required this.url,
@@ -13,8 +14,9 @@ class Cover extends StatelessWidget {
     this.radius = 8,
     this.icon = Icons.music_note_rounded,
     this.urlResolved = false,
+    this.cacheWidth,
+    this.priority = CoverLoadPriority.normal,
   }) : _isThumbnail = false,
-       cacheWidth = null,
        placeholderColor = null,
        placeholderIconColor = null;
 
@@ -29,6 +31,7 @@ class Cover extends StatelessWidget {
     this.cacheWidth,
     this.placeholderColor,
     this.placeholderIconColor,
+    this.priority = CoverLoadPriority.normal,
   }) : _isThumbnail = true;
 
   final String url;
@@ -41,21 +44,80 @@ class Cover extends StatelessWidget {
   final int? cacheWidth;
   final Color? placeholderColor;
   final Color? placeholderIconColor;
+  final CoverLoadPriority priority;
   final bool _isThumbnail;
 
   static const _defaultRadius = BorderRadius.all(Radius.circular(8));
 
+  @override
+  State<Cover> createState() => _CoverState();
+}
+
+class _CoverState extends State<Cover> {
+  String _registeredUrl = '';
+
+  String _resolvedImageUrl() =>
+      widget.urlResolved ? widget.url : resolveCoverUrl(widget.url);
+
+  void _syncVisibilityProbe(String nextUrl) {
+    if (nextUrl == _registeredUrl) return;
+    if (_registeredUrl.isNotEmpty) {
+      CoverImage.unregisterVisibilityProbe(_registeredUrl, _isVisibleInViewport);
+    }
+    _registeredUrl = nextUrl;
+    if (nextUrl.isNotEmpty) {
+      CoverImage.registerVisibilityProbe(nextUrl, _isVisibleInViewport);
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _syncVisibilityProbe(_resolvedImageUrl());
+  }
+
+  @override
+  void didUpdateWidget(covariant Cover oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.url != widget.url || oldWidget.urlResolved != widget.urlResolved) {
+      _syncVisibilityProbe(_resolvedImageUrl());
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_registeredUrl.isNotEmpty) {
+      CoverImage.unregisterVisibilityProbe(_registeredUrl, _isVisibleInViewport);
+      _registeredUrl = '';
+    }
+    super.dispose();
+  }
+
+  bool _isVisibleInViewport() {
+    if (!mounted) return false;
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.attached || !box.hasSize) return false;
+    final RenderObject? viewport = RenderAbstractViewport.maybeOf(box);
+    if (viewport is! RenderBox || !viewport.attached || !viewport.hasSize) {
+      return true;
+    }
+    // 仅执行一次 RenderObject 变换矩阵遍历，避免分别计算左上/右下造成两次祖先链遍历。
+    final transform = box.getTransformTo(viewport);
+    final itemRect = MatrixUtils.transformRect(transform, Offset.zero & box.size);
+    return (Offset.zero & viewport.size).overlaps(itemRect);
+  }
+
   Widget _placeholder(BuildContext context) {
-    final colors = placeholderColor == null || placeholderIconColor == null
+    final colors = widget.placeholderColor == null || widget.placeholderIconColor == null
         ? Theme.of(context).colorScheme
         : null;
     return ColoredBox(
-      color: placeholderColor ?? colors!.surfaceContainerHighest,
+      color: widget.placeholderColor ?? colors!.surfaceContainerHighest,
       child: Center(
         child: Icon(
-          icon,
-          size: (size ?? 40) * 0.45,
-          color: placeholderIconColor ?? colors!.onSurfaceVariant,
+          widget.icon,
+          size: (widget.size ?? 40) * 0.45,
+          color: widget.placeholderIconColor ?? colors!.onSurfaceVariant,
         ),
       ),
     );
@@ -63,29 +125,30 @@ class Cover extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final image = urlResolved ? url : resolveCoverUrl(url);
-    final decodeWidth = _isThumbnail
-        ? (cacheWidth ?? (size! * MediaQuery.devicePixelRatioOf(context)).ceil())
-        : null;
+    final image = _registeredUrl;
+    final decodeWidth = widget.cacheWidth ??
+        (widget._isThumbnail
+            ? (widget.size! * MediaQuery.devicePixelRatioOf(context)).ceil()
+            : null);
     // 保持 ClipRRect 稳定包裹在封面外层，避免每张图解码完成瞬间动态切换渲染层结构造成抖动。
     return ClipRRect(
-      borderRadius: radius == 8 ? _defaultRadius : BorderRadius.circular(radius),
+      borderRadius: widget.radius == 8 ? Cover._defaultRadius : BorderRadius.circular(widget.radius),
       child: SizedBox(
-        width: size,
-        height: size,
+        width: widget.size,
+        height: widget.size,
         child: image.isEmpty
             ? _placeholder(context)
             : Image(
                 image: ResizeImage.resizeIfNeeded(
                   decodeWidth,
                   null,
-                  CoverImage(image),
+                  CoverImage(image, priority: widget.priority),
                 ),
                 fit: BoxFit.cover,
                 // 列表缩略图已按 1:1 物理像素解码，用 low 过滤省去 GPU mipmap 生成开销。
-                filterQuality: _isThumbnail ? FilterQuality.low : FilterQuality.medium,
+                filterQuality: widget._isThumbnail ? FilterQuality.low : FilterQuality.medium,
                 gaplessPlayback: true,
-                excludeFromSemantics: _isThumbnail,
+                excludeFromSemantics: widget._isThumbnail,
                 errorBuilder: (context, _, _) => _placeholder(context),
                 // 列表滚动时避免图片淡入造成闪烁，且命中内存缓存时不额外构造占位组件树。
                 frameBuilder: (context, child, frame, synchronous) =>

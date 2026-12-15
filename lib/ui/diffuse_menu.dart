@@ -32,8 +32,13 @@ class DiffuseMenuButton<T> extends StatelessWidget {
     required this.tooltip,
     this.enabled = true,
     this.compact = false,
+    this.omitTouchTooltip = false,
+    this.desktop,
+    this.color,
+    this.disabledColor,
     this.icon,
     this.child,
+    this.captureGuard,
   });
 
   final List<DiffuseMenuItem<T>> Function(BuildContext) itemBuilder;
@@ -42,8 +47,14 @@ class DiffuseMenuButton<T> extends StatelessWidget {
   final bool enabled;
   /// 列表行内设为 true 时改用轻量按钮，避免每行挂载标准 IconButton。
   final bool compact;
+  final bool omitTouchTooltip;
+  final bool? desktop;
+  final Color? color;
+  final Color? disabledColor;
   final Widget? icon;
   final Widget? child;
+  /// 弹层打开时捕获的身份令牌；返回时对比当前仍挂载控件的令牌，覆盖列表刷新、账号切换与槽位复用。
+  final Object? Function()? captureGuard;
 
   Future<void> _open(BuildContext context) async {
     final button = context.findRenderObject();
@@ -54,6 +65,7 @@ class DiffuseMenuButton<T> extends StatelessWidget {
     final anchor = topLeft & button.size;
     final items = itemBuilder(context);
     if (items.isEmpty) return;
+    final beforeGuard = captureGuard?.call();
     final selected = await navigator.push<({T value})>(
       _DiffuseMenuRoute<T>(
         anchor: anchor,
@@ -67,7 +79,14 @@ class DiffuseMenuButton<T> extends StatelessWidget {
         disableAnimations: MediaQuery.disableAnimationsOf(context),
       ),
     );
-    if (selected != null) onSelected(selected.value);
+    // 弹层返回时必须确认触发控件仍挂载，且最新挂载实例的身份令牌未变，避免失效 context 与过期动作。
+    if (selected == null || !context.mounted) return;
+    final current = context.widget;
+    if (current is! DiffuseMenuButton<T>) return;
+    if (beforeGuard != null && current.captureGuard?.call() != beforeGuard) {
+      return;
+    }
+    current.onSelected(selected.value);
   }
 
   @override
@@ -76,6 +95,10 @@ class DiffuseMenuButton<T> extends StatelessWidget {
     if (child == null && compact) {
       return CompactIconButton(
         tooltip: tooltip,
+        omitTouchTooltip: omitTouchTooltip,
+        desktop: desktop,
+        color: color,
+        disabledColor: disabledColor,
         icon: icon ?? Icon(Icons.adaptive.more),
         onPressed: onPressed,
       );

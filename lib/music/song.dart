@@ -33,14 +33,71 @@ String resolveThumbnailCoverUrl(String input, [int size = 150]) {
 
   final resolved = _computeThumbnailCoverUrl(input, size);
   if (_thumbnailCoverUrlCache.length >= _thumbnailCoverUrlCacheLimit) {
-    _thumbnailCoverUrlCache.clear();
+    // 按插入顺序渐进淘汰最旧条目，避免达到上限时整表清空导致回滚命中率骤降。
+    _thumbnailCoverUrlCache.remove(_thumbnailCoverUrlCache.keys.first);
   }
   _thumbnailCoverUrlCache[cacheKey] = resolved;
   return resolved;
 }
 
+/// 仅放行已规范的纯 ASCII HTTPS 地址走零 Uri 构造快路径，其余特殊情况一律回退标准 Uri.tryParse。
+String? _tryFastThumbnailCoverUrl(String input, int size) {
+  final len = input.length;
+  if (len <= 8 || !input.startsWith('https://')) return null;
+  var slash = -1;
+  for (var i = 8; i < len; i++) {
+    final c = input.codeUnitAt(i);
+    if (slash < 0) {
+      if (c == 0x2f) {
+        slash = i;
+        continue;
+      }
+      // 主机段仅接受小写字母、数字、点与连字符，排除大写归一化、端口、userInfo 与无路径查询。
+      final isHostChar = (c >= 0x61 && c <= 0x7a) ||
+          (c >= 0x30 && c <= 0x39) ||
+          c == 0x2e ||
+          c == 0x2d;
+      if (!isHostChar) return null;
+    } else {
+      final isPathSafe = (c >= 0x61 && c <= 0x7a) ||
+          (c >= 0x41 && c <= 0x5a) ||
+          (c >= 0x30 && c <= 0x39) ||
+          c == 0x2f ||
+          c == 0x2e ||
+          c == 0x2d ||
+          c == 0x5f ||
+          c == 0x3f ||
+          c == 0x26 ||
+          c == 0x3d;
+      if (!isPathSafe) return null;
+      // 含 dot-segment（/. 或 /..）交由 Uri 规范化，避免与标准解析不一致。
+      if (c == 0x2e && input.codeUnitAt(i - 1) == 0x2f) return null;
+    }
+  }
+  final hostEnd = slash >= 0 ? slash : len;
+  final hostLen = hostEnd - 8;
+  if (hostLen <= 0) return null;
+  final isKugou = (hostLen >= 10 && input.startsWith('.kugou.com', hostEnd - 10)) ||
+      (hostLen >= 10 && input.startsWith('.kgimg.com', hostEnd - 10));
+  if (!isKugou) return input;
+  if (hostLen == 12 && input.startsWith('c1.kgimg.com', 8)) return null;
+  if (slash < 0) return input;
+  final queryIdx = input.indexOf('?', slash);
+  final pathEnd = queryIdx >= 0 ? queryIdx : len;
+  var hit = input.indexOf('/stdmusic/480/', slash);
+  if (hit < 0 || hit + 14 > pathEnd) {
+    hit = input.indexOf('/stdmusic/240/', slash);
+  }
+  if (hit < 0 || hit + 14 > pathEnd) return input;
+  return '${input.substring(0, hit)}/stdmusic/$size/${input.substring(hit + 14)}';
+}
+
 String _computeThumbnailCoverUrl(String input, int size) {
-  final raw = input.trim().replaceAll('{size}', '$size');
+  final fast = _tryFastThumbnailCoverUrl(input, size);
+  if (fast != null) return fast;
+  final trimmed = input.trim();
+  if (trimmed.isEmpty) return '';
+  final raw = trimmed.contains('{size}') ? trimmed.replaceAll('{size}', '$size') : trimmed;
   final uri = Uri.tryParse(raw.startsWith('//') ? 'https:$raw' : raw);
   if (uri == null || uri.host.isEmpty || uri.userInfo.isNotEmpty ||
       (uri.scheme != 'http' && uri.scheme != 'https')) {
@@ -52,15 +109,35 @@ String _computeThumbnailCoverUrl(String input, int size) {
 
   final targetScheme = uri.scheme == 'http' ? 'https' : uri.scheme;
   final targetHost = isC1 ? 'imge.kugou.com' : uri.host;
-  var targetPath = uri.path;
-  if (targetPath.contains('/stdmusic/480/')) {
-    targetPath = targetPath.replaceFirst('/stdmusic/480/', '/stdmusic/$size/');
-  } else if (targetPath.contains('/stdmusic/240/')) {
-    targetPath = targetPath.replaceFirst('/stdmusic/240/', '/stdmusic/$size/');
+  final path = uri.path;
+  final has480 = path.contains('/stdmusic/480/');
+  final has240 = !has480 && path.contains('/stdmusic/240/');
+  if (!has480 && !has240) {
+    if (targetScheme == uri.scheme && targetHost == uri.host) {
+      return uri.toString();
+    }
+    return uri.replace(scheme: targetScheme, host: targetHost).toString();
   }
-  if (targetScheme == uri.scheme && targetHost == uri.host && targetPath == uri.path) {
-    return uri.toString();
+  // 常见 HTTPS 酷狗地址直接在规范化路径区间替换尺寸段，避免每次未命中都触发 Uri.replace 重构造。
+  if (targetScheme == uri.scheme && targetHost == uri.host) {
+    final normalized = uri.toString();
+    final pathStart = normalized.indexOf('/', uri.scheme.length + 3);
+    if (pathStart >= 0) {
+      final queryIdx = normalized.indexOf('?', pathStart);
+      final fragIdx = normalized.indexOf('#', pathStart);
+      var pathEnd = normalized.length;
+      if (queryIdx >= 0 && queryIdx < pathEnd) pathEnd = queryIdx;
+      if (fragIdx >= 0 && fragIdx < pathEnd) pathEnd = fragIdx;
+      final needle = has480 ? '/stdmusic/480/' : '/stdmusic/240/';
+      final hit = normalized.indexOf(needle, pathStart);
+      if (hit >= 0 && hit + needle.length <= pathEnd) {
+        return '${normalized.substring(0, hit)}/stdmusic/$size/${normalized.substring(hit + needle.length)}';
+      }
+    }
   }
+  final targetPath = has480
+      ? path.replaceFirst('/stdmusic/480/', '/stdmusic/$size/')
+      : path.replaceFirst('/stdmusic/240/', '/stdmusic/$size/');
   return uri.replace(scheme: targetScheme, host: targetHost, path: targetPath).toString();
 }
 

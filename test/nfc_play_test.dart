@@ -443,7 +443,7 @@ void main() {
           ),
         ),
       );
-      await tester.tap(find.byTooltip('歌曲操作'));
+      await tester.tap(find.bySemanticsLabel('歌曲操作'));
       await tester.pumpAndSettle();
       expect(find.text('写入 NFC 贴纸'), findsNothing);
     });
@@ -566,7 +566,7 @@ void main() {
           ),
         ),
       );
-      await tester.tap(find.byTooltip('歌曲操作'));
+      await tester.tap(find.bySemanticsLabel('歌曲操作'));
       await tester.pumpAndSettle();
       expect(find.text('写入 NFC 贴纸'), findsOneWidget);
 
@@ -880,7 +880,12 @@ class _TestPlayer extends Playback {
   _TestPlayer(super.store, {super.nfc});
 
   @override
-  Future<void> playTracks(List<Track> items, {bool resumeCurrent = false}) async {
+  Future<bool> playTracks(
+    List<Track> items, {
+    bool resumeCurrent = false,
+    bool Function()? isCurrent,
+  }) async {
+    if (items.isEmpty || isCurrent?.call() == false) return false;
     final existing = {for (final track in tracks.value) track.id: track};
     for (final track in items) {
       existing[track.id] = track;
@@ -894,6 +899,7 @@ class _TestPlayer extends Playback {
         queueIndex: list.indexWhere((track) => track.id == items.first.id),
       ),
     );
+    return true;
   }
 }
 

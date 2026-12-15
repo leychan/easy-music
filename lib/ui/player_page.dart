@@ -1,38 +1,29 @@
 import 'dart:async';
 import 'dart:io' show Platform;
 
-import 'package:android_file_picker/android_file_picker.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 import '../account/account.dart';
-import '../account/kugou/kugou_auth.dart';
 import '../music/music_library.dart';
-import '../music/song.dart';
 import '../nfc/nfc_playback.dart';
+import '../platform/platform.dart';
 import '../player/lyrics.dart';
 import '../player/playback.dart';
+import '../player/playback_bindings.dart';
 import '../player/session_store.dart';
 import '../player/track.dart';
-import 'app_background.dart';
-import 'app_dialog.dart';
 import 'appearance.dart';
 import 'desktop_workspace.dart';
-import 'diffuse_menu.dart';
 import 'discover_page.dart';
-import 'external_actions.dart';
-import 'glass_tabs.dart';
-import 'mini_player_bar.dart';
 import 'music_toast.dart';
 import 'my_page.dart';
 import 'now_playing.dart';
 import 'player_controls.dart';
+import 'player_page_shell.dart';
 import 'queue_panel.dart';
 import 'search_page.dart';
-
-enum _DesktopAction { mini, lyrics }
 
 class PlayerPage extends StatefulWidget {
   const PlayerPage({
@@ -41,16 +32,16 @@ class PlayerPage extends StatefulWidget {
     this.appearance,
     this.account,
     this.library,
+    this.bindings,
     this.sessionStore,
   });
 
   final Playback player;
   final Appearance? appearance;
   final SessionStore? sessionStore;
-  @visibleForTesting
   final Account? account;
-  @visibleForTesting
   final MusicLibrary? library;
+  final PlaybackBindings? bindings;
 
   @override
   State<PlayerPage> createState() => _PlayerPageState();
@@ -59,6 +50,7 @@ class PlayerPage extends StatefulWidget {
 class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   late final _account = widget.account ?? Account();
   late final _library = widget.library ?? MusicLibrary(_account, store: widget.sessionStore);
+  PlaybackBindings? _ownedBindings;
   // 桌面切换标签会重建路由，用同一个存储保留发现页的滚动位置。
   final _discoverScroll = PageStorageBucket();
   final _section = ValueNotifier(AppSection.discover);
@@ -67,16 +59,14 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   bool _searchOpened = false;
   bool _pickingFile = false;
   bool _selectingQueueTrack = false;
-  bool _checkedPlaybackNotifications = false;
+  final _androidLifecycle = AndroidPlaybackLifecycleBridge();
+  static const _contentUriAccess = AndroidContentUriAccess();
   bool _mini = false;
   bool _desktopLyrics = false;
   StreamSubscription<Duration>? _desktopPosition;
   Timer? _desktopNextLineTimer;
-  late final StreamSubscription<String?> _metadataEvents;
-  StreamSubscription<String?>? _notificationTracks;
   StreamSubscription<String>? _nfcUris;
   int _nfcRequestId = 0;
-  (String, int, int)? _metadataTrack;
   String? _desktopLyricsSource;
   String? _desktopLine;
   List<LyricLine> _desktopLines = const [];
@@ -87,30 +77,21 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    if (Platform.isAndroid) {
-      _updateAndroidPlaybackVisibility(WidgetsBinding.instance.lifecycleState);
-    }
+    _androidLifecycle.syncVisibility(
+      player,
+      WidgetsBinding.instance.lifecycleState,
+    );
     _account.addListener(_accountChanged);
     unawaited(_account.checkDailyVip());
-    player.refreshTrackSource = _library.refreshQueuedTrack;
-    // 仅在当前曲目或队列内容变化时触发元数据补齐，避免纯缓冲/暂停事件反复回调。
-    _metadataEvents = player.mediaItem
-        .map((item) => item?.id)
-        .distinct()
-        .listen((_) => _loadTrackDetails());
-    player.tracks.addListener(_loadTrackDetails);
-    if (Platform.isAndroid) {
-      player.isNotificationFavorite = (track) {
-        final song = Song.fromTrack(track);
-        return song != null && _library.isFavorite(song);
-      };
-      player.onToggleNotificationFavorite = _toggleNotificationFavorite;
-      _library.addListener(player.refreshNotificationFavorite);
-      // 后台切歌也会加载收藏，通知与页面里的红心共用同一份状态。
-      _notificationTracks = player.mediaItem.map((item) => item?.id).distinct().listen((id) {
-        if (id?.startsWith('kg:') == true) unawaited(_library.loadFavorites());
-      });
-      player.refreshNotificationFavorite();
+    // 生产启动由 main 持有共享 PlaybackBindings；单独挂载页面（如测试）时按需兜底绑定。
+    if (widget.bindings == null && !PlaybackBindings.isBound(player)) {
+      _ownedBindings = PlaybackBindings(
+        player: player,
+        account: _account,
+        library: _library,
+      )
+        ..attachBeforeRestore()
+        ..attachAfterRestore();
     }
     if (player.nfc.isPlatformSupported) {
       _nfcUris = player.nfc.incomingUris.listen((uri) => unawaited(_handleNfcUri(uri)));
@@ -118,7 +99,10 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _notifyStartupIssues();
-      _checkPlaybackNotifications();
+      _androidLifecycle.checkNotificationsIfResumed(
+        player,
+        isMounted: () => mounted,
+      );
       if (player.nfc.isPlatformSupported) {
         unawaited(player.nfc.initialize());
       }
@@ -171,20 +155,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _toggleNotificationFavorite(Track track) async {
-    final song = Song.fromTrack(track);
-    if (song == null || _library.favoriteBusy(song)) return;
-    try {
-      await _library.toggleFavorite(song);
-    } on KugouFailure catch (error) {
-      await showPlaybackNotificationNotice(error.message);
-    } catch (_) {
-      await showPlaybackNotificationNotice('收藏操作失败，请稍后重试。');
-    }
-  }
-
   void _accountChanged() {
-    _loadTrackDetails();
     unawaited(_account.checkDailyVip());
   }
 
@@ -194,64 +165,30 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     if (warning != null) _showMessage(warning);
   }
 
-  void _checkPlaybackNotifications() {
-    // 控件随首屏显示，权限申请也要等应用进入前台。
-    if (!Platform.isAndroid || _checkedPlaybackNotifications ||
-        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
-      return;
-    }
-    _checkedPlaybackNotifications = true;
-    unawaited(_requestPlaybackNotifications());
-  }
-
-  Future<void> _requestPlaybackNotifications() async {
-    try {
-      if (await managePlaybackNotifications(automatic: true) && mounted) {
-        player.refreshMediaNotification();
-      }
-    } on Exception catch (error) {
-      debugPrint('Cannot request playback notification permission: ${error.runtimeType}');
-    }
-  }
-
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (Platform.isAndroid) _updateAndroidPlaybackVisibility(state);
+    _androidLifecycle.onLifecycleChanged(
+      player,
+      state,
+      isMounted: () => mounted,
+    );
     if (state == AppLifecycleState.resumed) {
-      if (Platform.isAndroid) {
-        player.refreshMediaNotification();
-        _checkPlaybackNotifications();
-      }
       player.checkSleepTimer();
       unawaited(_account.checkDailyVip());
     }
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.hidden) {
       player.saveProgress();
+      _library.discoverCache.flush();
     }
-  }
-
-  void _updateAndroidPlaybackVisibility(AppLifecycleState? state) {
-    // 下拉通知栏或打开权限弹窗时，应用仍可能在屏幕上可见。
-    player.setPlaybackUiVisible(
-      state == AppLifecycleState.resumed || state == AppLifecycleState.inactive,
-    );
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    if (Platform.isAndroid) player.setPlaybackUiVisible(false);
-    player.refreshTrackSource = null;
-    unawaited(_metadataEvents.cancel());
-    player.tracks.removeListener(_loadTrackDetails);
-    if (_notificationTracks != null) {
-      unawaited(_notificationTracks?.cancel());
-      _library.removeListener(player.refreshNotificationFavorite);
-      player.isNotificationFavorite = null;
-      player.onToggleNotificationFavorite = null;
-      player.refreshNotificationFavorite();
-    }
+    _androidLifecycle.onDetach(player);
+    // 仅回收页面自己创建的兜底绑定与依赖；共享启动层服务不随卸页拆除。
+    _ownedBindings?.dispose();
     unawaited(_nfcUris?.cancel());
     _account.removeListener(_accountChanged);
     if (widget.library == null) _library.dispose();
@@ -269,17 +206,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   }
 
   Future<void> _pickAudio() => _withFilePicker(() async {
-    final files = await FilePicker.pickFiles(
-      dialogTitle: '添加本地音乐',
-      type: FileType.audio,
-      // Android 保存文档的读取授权，播放器可直接打开原文件。
-      androidOptions: const FilePickerAndroidOptions(
-        safOptions: AndroidSAFOptions(
-          grant: AndroidSAFGrant.lifetime,
-          copyToCache: false,
-        ),
-      ),
-    );
+    final files = await _contentUriAccess.pickLocalAudioFiles();
     final knownSources = player.tracks.value
         .map((track) => track.source)
         .toSet();
@@ -311,7 +238,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   Future<void> _addLink() async {
     final track = await showDialog<Track>(
       context: context,
-      builder: (context) => const _LinkDialog(),
+      builder: (context) => const PlayerLinkDialog(),
     );
     if (track == null || !mounted) return;
     if (player.tracks.value.any((other) => other.source == track.source)) {
@@ -322,44 +249,6 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       await player.addTracks([track]);
     } catch (_) {
       _showMessage('无法添加音频链接。');
-    }
-  }
-
-  /// 播放和恢复队列时后台补齐当前歌曲，进度变化不重复发请求。
-  void _loadTrackDetails() {
-    final track = player.tracks.value.elementAtOrNull(player.index);
-    if (track == null || track.lyricHash == null || _account.client == null) {
-      _metadataTrack = null;
-      return;
-    }
-    final key = (track.id, track.albumAudioId, track.albumId);
-    if (_metadataTrack == key) return;
-    _metadataTrack = key;
-    if (track.artUri == null) unawaited(_loadTrackCover(track));
-    if (track.lyrics?.trim().isNotEmpty != true) {
-      unawaited(_loadTrackLyrics(track, player.mediaItem.value?.duration));
-    }
-  }
-
-  Future<void> _loadTrackCover(Track track) async {
-    try {
-      final cover = await _library.trackCover(track);
-      if (mounted && cover != null) await player.setArtwork(track, cover);
-    } on Exception {
-      // 封面加载失败时保留占位图，播放照常进行。
-    }
-  }
-
-  Future<void> _loadTrackLyrics(Track track, Duration? duration) async {
-    try {
-      final text = await _library.trackLyrics(
-        track, duration: track.duration > Duration.zero ? track.duration : duration,
-      );
-      if (mounted && text != null) {
-        await player.setLyrics(track, text, onlyIfMissing: true);
-      }
-    } on Exception {
-      // 自动加载失败后仍可手动选择歌词版本。
     }
   }
 
@@ -459,28 +348,14 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     if (_mini) {
-      return Scaffold(
-        appBar: AppBar(
-          toolbarHeight: 36,
-          actions: [
-            IconButton(
-              tooltip: '恢复主窗口',
-              icon: const Icon(Icons.open_in_full_rounded, size: 18),
-              onPressed: () => _setMini(false),
-            ),
-          ],
-        ),
-        body: Align(
-          alignment: Alignment.topCenter,
-          child: MiniPlayerBar(
-            player: player,
-            library: _library,
-            onOpen: ({required showLyrics}) async {
-              await _setMini(false);
-              if (mounted && !_mini) await _showNowPlaying(showLyrics: showLyrics);
-            },
-          ),
-        ),
+      return PlayerMiniWindowShell(
+        player: player,
+        library: _library,
+        onRestoreMain: () => _setMini(false),
+        onOpenPlayer: ({required showLyrics}) async {
+          await _setMini(false);
+          if (mounted && !_mini) await _showNowPlaying(showLyrics: showLyrics);
+        },
       );
     }
     final window = MediaQuery.sizeOf(context);
@@ -503,7 +378,15 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
             search: _searchOpened ? _buildSection(AppSection.search, desktop: true) : null,
             searchInput: _desktopSearchInput,
             queue: (onOpenPlayer) => _queuePanel(onOpenPlayer: onOpenPlayer),
-            sidebarActions: [_addMusicMenu(), if (Platform.isLinux) _desktopMenu()],
+            sidebarActions: [
+              PlayerAddMusicMenu(onPickLocal: _pickAudio, onAddLink: _addLink),
+              if (Platform.isLinux)
+                PlayerDesktopMenu(
+                  desktopLyrics: _desktopLyrics,
+                  onEnterMini: () => _setMini(true),
+                  onToggleDesktopLyrics: _toggleDesktopLyrics,
+                ),
+            ],
             onSelect: _selectSection,
             onSearch: (keyword) {
               _desktopSearch.value = (keyword: keyword, revision: (_desktopSearch.value?.revision ?? 0) + 1);
@@ -515,63 +398,6 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     }
     return _buildBody();
   }
-
-  Widget _addMusicMenu() => DiffuseMenuButton<String>(
-    tooltip: '添加音乐',
-    icon: const Icon(Icons.add_rounded),
-    onSelected: (value) => value == 'local' ? _pickAudio() : _addLink(),
-    itemBuilder: (_) => const [
-      DiffuseMenuItem(
-        value: 'local',
-        leadingIcon: Icon(Icons.library_music_outlined),
-        child: Text('本地音乐'),
-      ),
-      DiffuseMenuItem(
-        value: 'link',
-        leadingIcon: Icon(Icons.add_link_rounded),
-        child: Text('音频链接'),
-      ),
-    ],
-  );
-
-  Widget _desktopMenu() => DiffuseMenuButton<_DesktopAction>(
-    tooltip: '桌面播放',
-    onSelected: (action) => switch (action) {
-      _DesktopAction.mini => _setMini(true),
-      _DesktopAction.lyrics => _toggleDesktopLyrics(),
-    },
-    itemBuilder: (_) => [
-      _desktopMenuItem(
-        _DesktopAction.mini, Icons.picture_in_picture_alt_outlined, '迷你播放器',
-      ),
-      _desktopMenuItem(
-        _DesktopAction.lyrics, Icons.lyrics_outlined, '桌面歌词',
-        checked: _desktopLyrics,
-      ),
-    ],
-  );
-
-  DiffuseMenuItem<_DesktopAction> _desktopMenuItem(
-    _DesktopAction action, IconData icon, String label, {bool? checked}
-  ) => DiffuseMenuItem(
-    value: action,
-    child: Semantics(
-      checked: checked,
-      child: Row(
-        children: [
-          Icon(icon, size: 20),
-          const SizedBox(width: 12),
-          Expanded(child: Text(label)),
-          const SizedBox(width: 12),
-          // 两项都留出勾选位置，切换桌面歌词时菜单宽度保持一致。
-          SizedBox(
-            width: 18,
-            child: checked == true ? const Icon(Icons.check_rounded, size: 18) : null,
-          ),
-        ],
-      ),
-    ),
-  );
 
   Widget _queuePanel({VoidCallback? onOpenPlayer, int locateRequest = 0}) => PlaybackQueuePanel(
     player: player,
@@ -614,7 +440,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
   Widget _buildBody() => ValueListenableBuilder(
     valueListenable: _section,
-    builder: (context, section, _) => _QueueAwareScaffold(
+    builder: (context, section, _) => PlayerMobileShell(
       section: section,
       onChanged: _selectSection,
       queue: (request) => _queuePanel(locateRequest: request),
@@ -658,265 +484,4 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       appearance: widget.appearance,
     ),
   };
-}
-
-/// 切换标签时保留发现和搜索的内容与滚动位置。
-class _MobileSection extends StatelessWidget {
-  const _MobileSection({
-    required this.section, required this.discover, required this.search, required this.content,
-  });
-
-  final AppSection section;
-  final Widget Function(bool active) discover;
-  final Widget? search;
-  final Widget? content;
-
-  @override
-  Widget build(BuildContext context) => Stack(
-    fit: StackFit.expand,
-    children: [
-      Visibility(
-        visible: section == AppSection.discover,
-        maintainState: true,
-        child: discover(section == AppSection.discover),
-      ),
-      if (search case final page?)
-        Visibility(visible: section == AppSection.search, maintainState: true, child: page),
-      ?content,
-    ],
-  );
-}
-
-/// 手机和平板共用一棵页面树，旋转或分屏时保留搜索结果和滚动位置。
-class _QueueAwareScaffold extends StatefulWidget {
-  const _QueueAwareScaffold({
-    required this.section,
-    required this.onChanged,
-    required this.queue,
-    required this.discover,
-    required this.search,
-    required this.content,
-    required this.player,
-    required this.library,
-    required this.onOpenPlayer,
-  });
-
-  final AppSection section;
-  final ValueChanged<AppSection> onChanged;
-  final Widget Function(int locateRequest) queue;
-  final Widget Function(bool active) discover;
-  final Widget? search;
-  final Widget? content;
-  final Playback player;
-  final MusicLibrary library;
-  final void Function({required bool showLyrics}) onOpenPlayer;
-
-  @override
-  State<_QueueAwareScaffold> createState() => _QueueAwareScaffoldState();
-}
-
-class _QueueAwareScaffoldState extends State<_QueueAwareScaffold> {
-  static const _destinations = [
-    NavigationDestination(
-      icon: Icon(Icons.explore_outlined),
-      selectedIcon: Icon(Icons.explore_rounded),
-      label: '发现',
-    ),
-    NavigationDestination(icon: Icon(Icons.search_rounded), label: '搜索'),
-    NavigationDestination(
-      icon: Icon(Icons.person_outline_rounded),
-      selectedIcon: Icon(Icons.person_rounded),
-      label: '我的',
-    ),
-  ];
-  static const _queueWidth = 312.0;
-  static const _queueInset = 8.0;
-
-  final _bottomBackdropKey = BackdropKey();
-  bool _showQueue = false;
-  int _queueLocateRequest = 0;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final width = MediaQuery.sizeOf(context).width - MediaQuery.viewPaddingOf(context).horizontal;
-    final tablet = theme.platform != TargetPlatform.linux && width >= 600;
-    final docked = tablet && width >= 980;
-    final phoneQueue = _showQueue && !tablet;
-    final overlayQueue = _showQueue && tablet && !docked;
-    final queueInset = tablet ? _queueInset : 0.0;
-    void closeQueue() => setState(() => _showQueue = false);
-    void select(int index) {
-      if (_showQueue && !docked) closeQueue();
-      widget.onChanged(AppSection.values[index]);
-    }
-
-    final page = PopScope(
-      canPop: !_showQueue || docked,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _showQueue && !docked) closeQueue();
-      },
-      child: Scaffold(
-        backgroundColor: Colors.transparent,
-        // 手机内容延伸到悬浮栏下，列表通过 Scaffold 留出的底部间距避让。
-        extendBody: !tablet,
-        body: SafeArea(
-          bottom: false,
-          child: Row(
-            children: [
-              SizedBox(
-                width: tablet ? 80 : 0,
-                child: tablet ? NavigationRail(
-                  backgroundColor: Colors.transparent,
-                  labelType: NavigationRailLabelType.all,
-                  scrollable: true,
-                  selectedIndex: widget.section.index,
-                  onDestinationSelected: select,
-                  destinations: [
-                    for (final destination in _destinations)
-                      NavigationRailDestination(
-                        icon: destination.icon,
-                        selectedIcon: destination.selectedIcon,
-                        label: Text(destination.label),
-                      ),
-                  ],
-                ) : null,
-              ),
-              Expanded(
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    Padding(
-                      padding: EdgeInsets.only(
-                        right: _showQueue && docked ? _queueWidth + _queueInset : 0,
-                      ),
-                      child: Visibility(
-                        visible: !phoneQueue,
-                        maintainState: true,
-                        child: ExcludeFocus(
-                          excluding: overlayQueue,
-                          child: _MobileSection(
-                            section: widget.section,
-                            discover: widget.discover,
-                            search: widget.search,
-                            content: widget.content,
-                          ),
-                        ),
-                      ),
-                    ),
-                    if (overlayQueue)
-                      ModalBarrier(
-                        color: colors.scrim.withValues(alpha: 0.18),
-                        semanticsLabel: '关闭播放队列',
-                        onDismiss: closeQueue,
-                      ),
-                    if (_showQueue)
-                      Positioned(
-                        top: queueInset,
-                        bottom: queueInset,
-                        left: tablet ? null : 0,
-                        right: queueInset,
-                        width: tablet ? _queueWidth : null,
-                        child: Material(
-                          color: tablet ? colors.surfaceContainerLow : Colors.transparent,
-                          borderRadius: tablet ? BorderRadius.circular(16) : null,
-                          clipBehavior: tablet ? Clip.antiAlias : Clip.none,
-                          child: widget.queue(_queueLocateRequest),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-        bottomNavigationBar: BackdropGroup(
-          backdropKey: _bottomBackdropKey,
-          child: SafeArea(
-            top: false,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                MiniPlayerBar(
-                  player: widget.player,
-                  library: widget.library,
-                  onOpen: widget.onOpenPlayer,
-                  onToggleQueue: tablet ? () => setState(() => _showQueue = !_showQueue) : null,
-                  queueVisible: _showQueue,
-                ),
-                if (!tablet)
-                  GlassNavigationBar(
-                    selectedIndex: phoneQueue ? _destinations.length : widget.section.index,
-                    onDestinationSelected: (index) {
-                      if (index == _destinations.length) {
-                        setState(() {
-                          _showQueue = true;
-                          _queueLocateRequest++;
-                        });
-                      } else {
-                        select(index);
-                      }
-                    },
-                    destinations: const [
-                      ..._destinations,
-                      NavigationDestination(icon: Icon(Icons.queue_music_rounded), label: '队列'),
-                    ],
-                  ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-    return AppBackground(child: page);
-  }
-}
-
-class _LinkDialog extends StatefulWidget {
-  const _LinkDialog();
-
-  @override
-  State<_LinkDialog> createState() => _LinkDialogState();
-}
-
-class _LinkDialogState extends State<_LinkDialog> {
-  final _url = TextEditingController();
-  String? _error;
-
-  @override
-  void dispose() {
-    _url.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    try {
-      final track = Track.online(const Uuid().v4(), _url.text);
-      Navigator.pop(context, track);
-    } on FormatException catch (error) {
-      setState(() => _error = error.message);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => AppDialog(
-    title: const Text('添加音频链接'),
-    content: TextField(
-      controller: _url,
-      autofocus: true,
-      keyboardType: TextInputType.url,
-      textInputAction: TextInputAction.done,
-      autocorrect: false,
-      decoration: InputDecoration(labelText: 'HTTPS 音频直链', errorText: _error),
-      onSubmitted: (_) => _submit(),
-    ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('取消'),
-      ),
-      FilledButton(onPressed: _submit, child: const Text('添加')),
-    ],
-  );
 }

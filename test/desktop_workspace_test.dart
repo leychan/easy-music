@@ -1248,9 +1248,9 @@ void main() {
       session: const KugouSession(userid: 47, token: 'desktop-fm', nickname: '测试账号', avatar: ''),
       respond: (request) {
         if (request.url.path != fmRoute) return null;
-        final start = (calls(fmRoute) - 1) * 10 + 1;
+        final start = (calls(fmRoute) - 1) * 5 + 1;
         return {'status': 1, 'data': {'song_list': [
-          for (var id = start; id < start + 10 && id <= 40; id++)
+          for (var id = start; id < start + 5 && id <= 40; id++)
             {'FileHash': 'DM$id', 'SongName': '桌面 FM $id', 'Audioid': id},
         ]}};
       },
@@ -1281,22 +1281,22 @@ void main() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pumpAndSettle();
-    expect([calls(fmRoute), calls(dailyRoute), calls(playlistsRoute)], [1, 1, 1]);
+    expect([calls(fmRoute), calls(dailyRoute), calls(playlistsRoute)], [3, 1, 1]);
     expect(find.text('桌面 FM 1'), findsOneWidget);
 
     await tester.tap(find.byTooltip('刷新每日推荐'));
     await tester.pumpAndSettle();
-    expect([calls(fmRoute), calls(dailyRoute), calls(playlistsRoute)], [1, 2, 1]);
+    expect([calls(fmRoute), calls(dailyRoute), calls(playlistsRoute)], [3, 2, 1]);
     expect(find.text('桌面 FM 1'), findsOneWidget);
 
     await tester.tap(viewAll('私人 FM'));
     await tester.pumpAndSettle();
     final fm = find.byType(SongListPage);
     final scrollable = find.descendant(of: fm, matching: find.byType(Scrollable));
-    await tester.scrollUntilVisible(find.text('桌面 FM 11'), 150, scrollable: scrollable);
+    await tester.scrollUntilVisible(find.text('桌面 FM 16'), 150, scrollable: scrollable);
     await tester.pumpAndSettle();
-    expect(find.text('桌面 FM 11').hitTestable(), findsOneWidget);
-    expect(calls(fmRoute), 2);
+    expect(find.text('桌面 FM 16').hitTestable(), findsOneWidget);
+    expect(calls(fmRoute), 6);
   });
 
   for (final (platform, size, device) in const [
@@ -1450,8 +1450,8 @@ void main() {
       await tester.pumpAndSettle();
       final recommendedPage = find.byType(RecommendedPlaylistsPage);
       expect(find.descendant(of: recommendedPage, matching: horizontal), findsNothing);
-      final firstTile = find.widgetWithText(ListTile, '测试歌单 1');
-      final secondTile = find.widgetWithText(ListTile, '测试歌单 2');
+      final firstTile = find.widgetWithText(PlaylistListTile, '测试歌单 1');
+      final secondTile = find.widgetWithText(PlaylistListTile, '测试歌单 2');
       expect(tester.getTopLeft(firstTile).dx, tester.getTopLeft(secondTile).dx);
       expect(tester.getTopLeft(firstTile).dy, lessThan(tester.getTopLeft(secondTile).dy));
       expect(requests.where((url) => url.path == '/v2/special_recommend'), hasLength(1));
@@ -2215,13 +2215,16 @@ void main() {
     expect(find.byTooltip('新建歌单'), findsOneWidget);
     expect(find.byTooltip('导入歌单'), findsOneWidget);
     expect(find.byType(GridView), findsNothing);
-    final liked = find.widgetWithText(ListTile, '我喜欢');
-    final commute = find.widgetWithText(ListTile, '通勤歌单');
+    final liked = find.widgetWithText(PlaylistListTile, '我喜欢');
+    final commute = find.widgetWithText(PlaylistListTile, '通勤歌单');
     expect(tester.getTopLeft(liked).dx, tester.getTopLeft(commute).dx);
     expect(tester.getTopLeft(liked).dy, lessThan(tester.getTopLeft(commute).dy));
-    expect((tester.widget<ListTile>(commute).leading as Cover).size, 52);
+    expect(
+      tester.widget<Cover>(find.descendant(of: commute, matching: find.byType(Cover))).size,
+      52,
+    );
     expect(find.descendant(of: commute, matching: find.text('12 首')), findsOneWidget);
-    final edit = find.byTooltip('编辑歌单');
+    final edit = find.bySemanticsLabel('编辑歌单');
     expect(find.descendant(of: liked, matching: edit), findsNothing);
     await tester.tap(find.descendant(of: commute, matching: edit));
     await tester.pumpAndSettle();
@@ -2255,7 +2258,7 @@ void main() {
     await tester.tap(find.widgetWithText(ListTile, '我的喜欢'));
     await tester.pumpAndSettle();
     expect(find.text('收藏歌曲甲'), findsOneWidget);
-    await tester.tap(find.byTooltip('取消收藏'));
+    await tester.tap(find.bySemanticsLabel('取消收藏'));
     await tester.pumpAndSettle();
     expect(find.text('收藏歌曲甲'), findsNothing);
     expect(find.text('这个列表里还没有歌曲。'), findsOneWidget);
@@ -2486,17 +2489,13 @@ void main() {
         Map<String, Object> batch(int first) => {
           'status': 1,
           'data': {'song_list': [
-            for (var id = first; id < first + 10; id++)
+            for (var id = first; id < first + 5; id++)
               {'FileHash': 'FM$id', 'SongName': '共享推荐$id', 'Audioid': id},
           ]},
         };
-        return switch (++batches) {
-          1 => batch(1),
-          2 => batch(11),
-          3 => batch(21),
-          4 => pendingBatch.future.then((_) => batch(31)),
-          _ => {'status': 1, 'data': {'song_list': []}},
-        };
+        final first = batches++ * 5 + 1;
+        if (batches == 10) return pendingBatch.future.then((_) => batch(first));
+        return batch(first);
       },
     );
     final row = find.byKey(const PageStorageKey('私人 FM'));
@@ -2504,31 +2503,31 @@ void main() {
     final horizontalPosition = tester.state<ScrollableState>(horizontal).position;
     horizontalPosition.jumpTo(horizontalPosition.maxScrollExtent);
     await tester.pumpAndSettle();
-    expect(batches, 2);
+    expect(batches, 6);
 
     await tester.tap(viewAll('私人 FM'));
     await tester.pumpAndSettle();
     final vertical = find.descendant(of: find.byType(SongListPage), matching: find.byType(Scrollable));
-    await tester.scrollUntilVisible(find.text('共享推荐11'), 120, scrollable: vertical);
-    expect(batches, 2);
-    await tester.scrollUntilVisible(find.text('共享推荐21'), 120, scrollable: vertical);
+    await tester.scrollUntilVisible(find.text('共享推荐16'), 120, scrollable: vertical);
+    expect(batches, 6);
+    await tester.scrollUntilVisible(find.text('共享推荐31'), 120, scrollable: vertical);
     await tester.pump();
-    expect(find.text('共享推荐21').hitTestable(), findsOneWidget);
+    expect(find.text('共享推荐31').hitTestable(), findsOneWidget);
 
     final verticalPosition = tester.state<ScrollableState>(vertical).position;
     verticalPosition.jumpTo(verticalPosition.maxScrollExtent);
     await tester.pump();
-    expect(batches, 4);
+    expect(batches, 10);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     // 已返回发现页时，仍要收到竖向列表发起的分页结果。
     pendingBatch.complete();
     await tester.pumpAndSettle();
-    // 第 31 首在四批歌曲的约八成处，跳到这里不会触发下一次请求。
-    horizontalPosition.jumpTo(horizontalPosition.maxScrollExtent * 0.8);
+    // 第 46 首在四批歌曲的四分之三处，跳到这里不会触发下一次请求。
+    horizontalPosition.jumpTo(horizontalPosition.maxScrollExtent * 0.76);
     await tester.pumpAndSettle();
-    expect(find.text('共享推荐31').hitTestable(), findsOneWidget);
-    expect(batches, 4);
+    expect(find.text('共享推荐46').hitTestable(), findsOneWidget);
+    expect(batches, 12);
   });
 
   testWidgets('Android 私人 FM 左滑自动追加，加载图标居中，失败可重试', (tester) async {
@@ -2543,10 +2542,12 @@ void main() {
         final ids = switch (++batches) {
           1 => [1, 2, 3, 4, 5],
           2 => [6, 7, 8, 9, 10],
-          3 => null,
-          4 => [10, 11, 12, 13, 14, 15],
-          5 => [16, 17, 18, 19, 20],
-          _ => [20],
+          3 => [11, 12, 13, 14, 15],
+          4 => null,
+          5 => [15, 16, 17, 18, 19, 20],
+          6 => [21, 22, 23, 24, 25],
+          7 => [26, 27, 28, 29, 30],
+          _ => [30],
         };
         if (ids == null) return pendingBatch.future.then((_) => {'status': 0});
         return {
@@ -2570,34 +2571,34 @@ void main() {
     expect(find.descendant(of: row, matching: find.byType(Cover)), findsWidgets);
     expect(find.descendant(of: row, matching: find.byType(FavoriteButton)), findsNothing);
     expect(find.text('私人推荐1').hitTestable(), findsOneWidget);
-    expect(batches, 2);
+    expect(batches, 3);
 
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pumpAndSettle();
     unawaited(tester.state<RefreshIndicatorState>(find.byType(RefreshIndicator)).show());
     await tester.pumpAndSettle();
-    expect(batches, 2);
-    expect(requests.where((url) => url.path == '/v2/personal_recommend'), hasLength(2));
+    expect(batches, 3);
+    expect(requests.where((url) => url.path == '/v2/personal_recommend'), hasLength(3));
     expect(requests.where((url) => url.path == '/v2/special_recommend'), hasLength(1));
     expect(requests.where((url) => url.path == '/everyday_song_recommend'), hasLength(2));
 
     await tester.drag(row, const Offset(-120, 0));
     await tester.pumpAndSettle();
-    expect(batches, 2);
+    expect(batches, 3);
 
-    // 暂停第二页响应，滑到尾项完全展开后检查加载图标的位置。
+    // 暂停第二批响应，滑到尾项完全展开后检查加载图标的位置。
     final position = tester.state<ScrollableState>(scroll).position;
     position.jumpTo(position.maxScrollExtent);
     await tester.pump();
-    expect(batches, 3);
+    expect(batches, 4);
     position.jumpTo(position.maxScrollExtent);
     await tester.pump();
     final spinner = find.byWidgetPredicate((widget) =>
       widget is CircularProgressIndicator && widget.semanticsLabel == '正在加载私人 FM',
     );
     final lastCover = find.descendant(
-      of: find.ancestor(of: find.text('私人推荐10'), matching: find.byType(InkWell)).first,
+      of: find.ancestor(of: find.text('私人推荐15'), matching: find.byType(InkWell)).first,
       matching: find.byType(Cover),
     );
     final coverCenter = tester.getCenter(lastCover);
@@ -2609,33 +2610,33 @@ void main() {
     await tester.pumpAndSettle();
     final retry = find.descendant(of: row, matching: find.widgetWithText(TextButton, '重试'));
     expect(tester.getCenter(retry).dy, closeTo(expectedCenter.dy, 0.01));
-    expect(batches, 3);
-    expect(find.text('私人推荐10').hitTestable(), findsOneWidget);
+    expect(batches, 4);
+    expect(find.text('私人推荐15').hitTestable(), findsOneWidget);
     await tester.tap(retry);
     await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(find.text('私人推荐11'), 150, scrollable: scroll);
-    expect(batches, 5);
-    expect(find.text('私人推荐10'), findsOneWidget);
-    expect(find.text('私人推荐11').hitTestable(), findsOneWidget);
+    await tester.scrollUntilVisible(find.text('私人推荐16'), 150, scrollable: scroll);
+    expect(batches, 7);
+    expect(find.text('私人推荐15'), findsOneWidget);
+    expect(find.text('私人推荐16').hitTestable(), findsOneWidget);
 
-    await tester.scrollUntilVisible(find.text('私人推荐20'), 240, scrollable: scroll);
+    await tester.scrollUntilVisible(find.text('私人推荐30'), 240, scrollable: scroll);
     await tester.pumpAndSettle();
     await tester.drag(row, const Offset(-150, 0));
     await tester.pumpAndSettle();
-    expect(batches, 8);
+    expect(batches, 10);
     await tester.drag(row, const Offset(-150, 0));
     await tester.pumpAndSettle();
-    expect(batches, 8);
+    expect(batches, 10);
     await tester.ensureVisible(viewAll('私人 FM'));
     await tester.pumpAndSettle();
     await tester.tap(viewAll('私人 FM'));
     await tester.pumpAndSettle();
     expect(find.widgetWithText(AppBar, '私人 FM'), findsOneWidget);
     expect(find.descendant(of: find.byType(SongListPage), matching: find.byType(FavoriteButton)), findsNothing);
-    expect(batches, 8);
+    expect(batches, 10);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
-    expect(find.text('私人推荐20').hitTestable(), findsOneWidget);
+    expect(find.text('私人推荐30').hitTestable(), findsOneWidget);
   });
 
   testWidgets('Android 搜索歌曲列表使用轻量化行布局，滚动时底部毛玻璃保持实时模糊', (tester) async {

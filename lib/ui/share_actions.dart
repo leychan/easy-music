@@ -2,8 +2,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../music/music_library.dart';
 import '../music/song.dart';
+import '../platform/platform.dart';
 import '../player/track.dart';
-import 'external_actions.dart';
 import 'music_toast.dart';
 
 Future<void> shareSong(

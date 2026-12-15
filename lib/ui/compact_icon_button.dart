@@ -14,6 +14,7 @@ class CompactIconButton extends StatelessWidget {
     this.size = 40,
     this.iconSize = 24,
     this.color,
+    this.disabledColor,
     this.selected = false,
     this.omitTouchTooltip = false,
     this.desktop,
@@ -25,6 +26,7 @@ class CompactIconButton extends StatelessWidget {
   final double size;
   final double iconSize;
   final Color? color;
+  final Color? disabledColor;
   final bool selected;
   /// 为 true 时触摸端直接用无状态 [Semantics]，跳过 [RawTooltip] 的
   /// SingleTickerProviderStateMixin 与 OverlayPortal 开销（适合 200+ 行高频滚动列表）。
@@ -38,21 +40,25 @@ class CompactIconButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final enabled = onPressed != null;
-    final needsTheme = desktop == null || (enabled ? color == null : true);
+    final needsTheme = desktop == null || (enabled ? color == null : disabledColor == null);
     final theme = needsTheme ? Theme.of(context) : null;
     final colors = theme?.colorScheme;
     final isDesktop = desktop ?? (theme!.platform == TargetPlatform.linux);
     final foreground = enabled
         ? (color ?? colors!.onSurfaceVariant)
-        : colors!.onSurface.withValues(alpha: 0.38);
-    final iconContent = Center(
-      child: icon is Icon && (icon as Icon).color == null && (icon as Icon).size == null
-          ? Icon((icon as Icon).icon, size: iconSize, color: foreground)
-          : IconTheme.merge(
+        : (disabledColor ?? colors!.onSurface.withValues(alpha: 0.38));
+    final iconContent = icon is Icon
+        ? Icon(
+            (icon as Icon).icon,
+            size: (icon as Icon).size ?? iconSize,
+            color: (icon as Icon).color ?? foreground,
+          )
+        : Center(
+            child: IconTheme.merge(
               data: IconThemeData(size: iconSize, color: foreground),
               child: icon,
             ),
-    );
+          );
     if (isDesktop) {
       return Tooltip(
         message: tooltip,
@@ -72,21 +78,28 @@ class CompactIconButton extends StatelessWidget {
         ),
       );
     }
+    if (omitTouchTooltip) {
+      // 独立语义按钮承载无障碍点击，内层 GestureDetector 跳过重复语义节点，兼顾辅助功能与低节点数。
+      return Semantics(
+        container: true,
+        button: true,
+        enabled: enabled,
+        selected: selected ? true : null,
+        label: tooltip,
+        onTap: onPressed,
+        child: GestureDetector(
+          excludeFromSemantics: true,
+          behavior: HitTestBehavior.opaque,
+          onTap: onPressed,
+          child: SizedBox.square(dimension: size, child: iconContent),
+        ),
+      );
+    }
     final touchTarget = GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: onPressed,
       child: SizedBox.square(dimension: size, child: iconContent),
     );
-    if (omitTouchTooltip) {
-      // 仅输出单个 label，避免同时写入 label 与 tooltip 造成无障碍服务开启时双倍 UTF-8 序列化。
-      return Semantics(
-        button: true,
-        enabled: enabled,
-        selected: selected ? true : null,
-        label: tooltip,
-        child: touchTarget,
-      );
-    }
     return RawTooltip(
       semanticsTooltip: tooltip,
       triggerMode: TooltipTriggerMode.manual,

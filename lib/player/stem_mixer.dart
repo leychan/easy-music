@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+
+import '../platform/platform.dart';
 import 'package:just_audio/just_audio.dart' as audio;
 
 class StemPreparation {
@@ -99,9 +101,8 @@ class StemMixer extends ChangeNotifier {
   final void Function(int id) onError;
   final bool Function()? allowKaraoke;
 
-  static const _methods = MethodChannel('dev.easymusic.easy_music/stems');
-  static const _events = EventChannel('dev.easymusic.easy_music/stem_events');
-  static const _external = MethodChannel('dev.easymusic.easy_music/external');
+  static const _methods = PlatformChannels.stems;
+  static const _events = PlatformChannels.stemEvents;
 
   StreamSubscription<dynamic>? _subscription;
   int _nextId = 0;
@@ -122,7 +123,9 @@ class StemMixer extends ChangeNotifier {
   bool clearing = false;
   bool mixEnabled = false;
   int _karaokeGeneration = 0;
+  bool _disposed = false;
 
+  bool get isDisposed => _disposed;
   bool get active => playbackId != null;
   Duration get outputLatency => playback?.outputLatency ?? Duration.zero;
   bool get changingKaraoke => active && _karaokeRequest == playbackId;
@@ -137,8 +140,12 @@ class StemMixer extends ChangeNotifier {
       }) ??
       false;
 
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
   StemPreparation? begin() {
-    if (preparation != null || clearing) return null;
+    if (_disposed || preparation != null || clearing) return null;
     _subscription ??= _events.receiveBroadcastStream().listen(
       _onEvent,
       onError: (Object error) {
@@ -147,7 +154,7 @@ class StemMixer extends ChangeNotifier {
       },
     );
     final request = preparation = StemPreparation(++_nextId);
-    notifyListeners();
+    _notify();
     return request;
   }
 
@@ -167,14 +174,14 @@ class StemMixer extends ChangeNotifier {
     final request = preparation;
     if (request == null || request.cancelled) return;
     request.cancelled = true;
-    notifyListeners();
+    _notify();
     await _methods.invokeMethod<void>('cancel', {'id': request.id});
   }
 
   void finish(StemPreparation request) {
     if (!identical(preparation, request)) return;
     preparation = null;
-    notifyListeners();
+    _notify();
   }
 
   Future<void> load({
@@ -188,7 +195,7 @@ class StemMixer extends ChangeNotifier {
   }) async {
     request.stage = 'loading';
     request.fraction = null;
-    notifyListeners();
+    _notify();
     final voice = vocalsFor(sourceTrackId);
     final music = accompanimentFor(sourceTrackId);
     final state = await _methods
@@ -203,6 +210,7 @@ class StemMixer extends ChangeNotifier {
           'repeatOne': repeatOne,
         })
         .timeout(const Duration(seconds: 10));
+    if (_disposed) return;
     playbackId = request.id;
     mixEnabled = true;
     trackId = sourceTrackId;
@@ -216,7 +224,7 @@ class StemMixer extends ChangeNotifier {
     karaokeError = null;
     _microphoneInput.value = null;
     masterVolume = volume;
-    notifyListeners();
+    _notify();
   }
 
   Future<StemPlayback?> close() async {
@@ -227,8 +235,8 @@ class StemMixer extends ChangeNotifier {
     playback = null;
     karaokeEnabled = false;
     karaokeError = null;
-    _microphoneInput.value = null;
-    notifyListeners();
+    if (!_disposed) _microphoneInput.value = null;
+    _notify();
     final state = await _methods.invokeMapMethod<Object?, Object?>('close');
     return state == null ? previous : StemPlayback(state);
   }
@@ -272,13 +280,11 @@ class StemMixer extends ChangeNotifier {
     final generation = _karaokeGeneration;
     _karaokeRequest = id;
     karaokeError = null;
-    notifyListeners();
+    _notify();
     try {
-      final granted = await _external.invokeMethod<bool>(
-        'karaokeMicrophonePermission',
-      );
-      if (generation != _karaokeGeneration || id != playbackId || allowKaraoke?.call() == false) return;
-      if (granted != true) {
+      final granted = await requestKaraokeMicrophonePermission();
+      if (_disposed || generation != _karaokeGeneration || id != playbackId || allowKaraoke?.call() == false) return;
+      if (!granted) {
         throw PlatformException(
           code: 'microphone',
           message: '请允许麦克风权限后开启 K 歌。',
@@ -287,7 +293,7 @@ class StemMixer extends ChangeNotifier {
       await _transport('karaoke', {'enabled': true});
     } finally {
       if (_karaokeRequest == id) _karaokeRequest = null;
-      if (id == playbackId) notifyListeners();
+      if (id == playbackId) _notify();
     }
   }
 
@@ -297,21 +303,21 @@ class StemMixer extends ChangeNotifier {
     double? mic,
     double? room,
   }) async {
-    if (!mixEnabled) return;
+    if (_disposed || !mixEnabled) return;
     vocals = voice ?? vocals;
     accompaniment = music ?? accompaniment;
     microphone = mic ?? microphone;
     reverb = room ?? reverb;
-    notifyListeners();
+    _notify();
     await _applyGains(true);
   }
 
   Future<void> setMixEnabled(bool enabled) async {
-    if (!active || enabled == mixEnabled) return;
+    if (_disposed || !active || enabled == mixEnabled) return;
     if (!enabled) await setKaraoke(false);
     await _applyGains(enabled);
     mixEnabled = enabled;
-    notifyListeners();
+    _notify();
   }
 
   // 伴奏由原声减去人声得到。两轨恢复等量即可还原歌曲，无需切换音频输出。
@@ -325,14 +331,14 @@ class StemMixer extends ChangeNotifier {
   }
 
   Future<void> clear() async {
-    if (active || preparation != null || clearing) return;
+    if (_disposed || active || preparation != null || clearing) return;
     clearing = true;
-    notifyListeners();
+    _notify();
     try {
       await _methods.invokeMethod<void>('clear');
     } finally {
       clearing = false;
-      notifyListeners();
+      _notify();
     }
   }
 
@@ -342,7 +348,7 @@ class StemMixer extends ChangeNotifier {
       method,
       args,
     );
-    if (id != null && id == playbackId && state != null) {
+    if (!_disposed && id != null && id == playbackId && state != null) {
       playback = StemPlayback(state);
       _updateKaraoke(state);
       onPlayback(false);
@@ -350,6 +356,7 @@ class StemMixer extends ChangeNotifier {
   }
 
   void _onEvent(dynamic data) {
+    if (_disposed) return;
     final event = data as Map<Object?, Object?>;
     final id = event['id'] as int;
     if (event['event'] == 'progress') {
@@ -358,7 +365,7 @@ class StemMixer extends ChangeNotifier {
       request.hasSourceProgress = true;
       request.stage = event['stage'] as String;
       request.fraction = event['fraction'] as double?;
-      notifyListeners();
+      _notify();
     } else if (id == playbackId) {
       if (event['event'] == 'error') {
         onError(id);
@@ -366,7 +373,7 @@ class StemMixer extends ChangeNotifier {
         karaokeError = '无法读取麦克风，请检查录音权限后重试。';
         karaokeEnabled = false;
         _microphoneInput.value = null;
-        notifyListeners();
+        _notify();
       } else if (event['event'] == 'position') {
         final previous = playback;
         // 轻量进度事件只包含 position（以及 K 歌时的输入电平），沿用已有的状态与延迟。
@@ -386,6 +393,7 @@ class StemMixer extends ChangeNotifier {
   }
 
   void _updateKaraoke(Map<Object?, Object?> state) {
+    if (_disposed) return;
     final enabled = state['karaoke'] == true;
     final input = state['microphoneInput'];
     _microphoneInput.value = enabled && input is Map
@@ -398,12 +406,20 @@ class StemMixer extends ChangeNotifier {
         : null;
     if (karaokeEnabled == enabled) return;
     karaokeEnabled = enabled;
-    notifyListeners();
+    _notify();
   }
 
   @override
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    final pending = preparation;
+    if (pending != null) {
+      pending.cancelled = true;
+      preparation = null;
+    }
     unawaited(_subscription?.cancel());
+    _subscription = null;
     _microphoneInput.dispose();
     super.dispose();
   }

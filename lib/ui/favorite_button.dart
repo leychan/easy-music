@@ -8,11 +8,12 @@ import '../music/song.dart';
 import '../player/track.dart';
 import 'compact_icon_button.dart';
 import 'music_toast.dart';
+import 'song_tile.dart' show SongTileStyleScope;
 
 /// 收藏状态由音乐库维护，任何一个红心的操作都会刷新其他入口。
 ///
-/// 在长列表中可由页面层统一监听 [MusicLibrary] 并传入 `listen: false` 与 `autoload: false`，
-/// 让每行红心退化为无状态组件，消除滚动时频繁增删监听器与分配 State 的开销。
+/// 默认按歌曲规范化 ID 与 `albumAudioId` 精准订阅 [MusicLibrary]，只刷新命中的红心；
+/// 列表中只需关闭 `autoload` 由页面统一预拉取，避免整页监听造成整行重建。
 class FavoriteButton extends StatelessWidget {
   const FavoriteButton({
     super.key,
@@ -86,19 +87,23 @@ class _ListeningFavoriteButtonState extends State<_ListeningFavoriteButton> {
   void initState() {
     super.initState();
     _favorite = _readFavorite();
-    widget.library.addListener(_favoriteChanged);
+    widget.library.addFavoriteListener(widget.song, _favoriteChanged);
     if (widget.autoload) unawaited(widget.library.loadFavorites());
   }
 
   @override
   void didUpdateWidget(covariant _ListeningFavoriteButton oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.library != widget.library) {
-      oldWidget.library.removeListener(_favoriteChanged);
-      widget.library.addListener(_favoriteChanged);
+    final libraryChanged = !identical(oldWidget.library, widget.library);
+    final songKeysChanged =
+        oldWidget.song.id.toUpperCase() != widget.song.id.toUpperCase() ||
+        oldWidget.song.albumAudioId != widget.song.albumAudioId;
+    if (libraryChanged || songKeysChanged) {
+      oldWidget.library.removeFavoriteListener(oldWidget.song, _favoriteChanged);
+      widget.library.addFavoriteListener(widget.song, _favoriteChanged);
     }
     _favorite = _readFavorite();
-    if (widget.autoload && (oldWidget.library != widget.library || !oldWidget.autoload)) {
+    if (widget.autoload && (libraryChanged || !oldWidget.autoload)) {
       unawaited(widget.library.loadFavorites());
     }
   }
@@ -110,12 +115,12 @@ class _ListeningFavoriteButtonState extends State<_ListeningFavoriteButton> {
 
   void _favoriteChanged() {
     final next = _readFavorite();
-    if (next != _favorite) setState(() => _favorite = next);
+    if (next != _favorite && mounted) setState(() => _favorite = next);
   }
 
   @override
   void dispose() {
-    widget.library.removeListener(_favoriteChanged);
+    widget.library.removeFavoriteListener(widget.song, _favoriteChanged);
     super.dispose();
   }
 
@@ -161,6 +166,29 @@ class _FavoriteButtonView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final tooltip = liked ? '取消收藏' : '收藏歌曲';
+    final onPressed = busy ? null : () => unawaited(_toggle(context));
+    if (compact) {
+      final style = SongTileStyleScope.maybeOf(context);
+      final icon = busy
+          ? const SizedBox.square(
+              dimension: 16,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Icon(liked ? Icons.favorite_rounded : Icons.favorite_border_rounded);
+      return CompactIconButton(
+        tooltip: tooltip,
+        size: 34,
+        iconSize: 20,
+        color: liked ? (style?.primaryColor ?? Theme.of(context).colorScheme.primary) : style?.actionColor,
+        disabledColor: style?.disabledActionColor,
+        selected: liked,
+        omitTouchTooltip: true,
+        desktop: style?.desktop,
+        onPressed: onPressed,
+        icon: icon,
+      );
+    }
     final icon = busy
         ? const SizedBox.square(
             dimension: 16,
@@ -171,18 +199,6 @@ class _FavoriteButtonView extends StatelessWidget {
             size: 20,
             color: liked ? Theme.of(context).colorScheme.primary : null,
           );
-    final tooltip = liked ? '取消收藏' : '收藏歌曲';
-    final onPressed = busy ? null : () => unawaited(_toggle(context));
-    if (compact) {
-      return CompactIconButton(
-        tooltip: tooltip,
-        size: 34,
-        iconSize: 20,
-        selected: liked,
-        onPressed: onPressed,
-        icon: icon,
-      );
-    }
     return IconButton(
       tooltip: tooltip,
       isSelected: liked,

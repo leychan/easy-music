@@ -4,11 +4,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../account/account.dart';
 import '../nfc/nfc_ui.dart';
+import '../platform/platform.dart';
 import '../player/playback.dart';
 import 'app_dialog.dart';
 import 'appearance.dart';
 import 'audio_cache_page.dart';
-import 'external_actions.dart';
 import 'playback_options.dart';
 import 'music_toast.dart';
 import 'update_check_tile.dart';

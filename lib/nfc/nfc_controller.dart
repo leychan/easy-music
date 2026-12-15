@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../platform/platform_channels.dart';
 import '../player/session_store.dart';
 
 /// Android 原生侧返回的 NFC 硬件、权限与系统总开关状态。
@@ -89,11 +90,8 @@ class MethodChannelNfcBridge implements NfcBridge {
   MethodChannelNfcBridge({
     MethodChannel? methodChannel,
     EventChannel? eventChannel,
-  }) : _methods =
-           methodChannel ?? const MethodChannel('dev.easymusic.easy_music/nfc'),
-       _events =
-           eventChannel ??
-           const EventChannel('dev.easymusic.easy_music/nfc_events');
+  }) : _methods = methodChannel ?? PlatformChannels.nfc,
+       _events = eventChannel ?? PlatformChannels.nfcEvents;
 
   final MethodChannel _methods;
   final EventChannel _events;
