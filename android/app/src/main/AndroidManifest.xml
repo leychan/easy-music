@@ -56,6 +56,12 @@
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="easymusic" android:host="play"/>
             </intent-filter>
+            <!-- 酷狗贴纸首条记录为外部类型，仅接收 NFC 派发。 -->
+            <intent-filter>
+                <action android:name="android.nfc.action.NDEF_DISCOVERED"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:scheme="vnd.android.nfc" android:host="ext" android:path="/dev.easymusic:kg"/>
+            </intent-filter>
         </activity-alias>
         <provider
             android:name=".UpdateFileProvider"

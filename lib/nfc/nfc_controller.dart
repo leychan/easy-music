@@ -1,11 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 
 import '../platform/platform_channels.dart';
 import '../player/session_store.dart';
+import 'nfc_uri.dart';
 
 /// Android 原生侧返回的 NFC 硬件、权限与系统总开关状态。
 class NfcStatus {
@@ -74,12 +77,15 @@ class NfcOperationFailure implements Exception {
   String toString() => '$code: $message';
 }
 
+enum NfcWriteTarget { easyMusic, kugou }
+
 /// NFC 原生桥接接口，便于在单测与 Widget 测试中替身注入。
 abstract interface class NfcBridge {
   Future<NfcStatus> getStatus();
   Future<void> setEnabled(bool enabled);
   Future<bool> openNfcSettings();
   Future<String?> consumeInitialUri();
+  Future<bool> playKugou(String uri, String filename);
   Future<int> startWriteSession(String uri);
   Future<void> stopWriteSession();
   Stream<Map<Object?, Object?>> get events;
@@ -121,6 +127,13 @@ class MethodChannelNfcBridge implements NfcBridge {
       _methods.invokeMethod<String>('consumeInitialUri');
 
   @override
+  Future<bool> playKugou(String uri, String filename) async =>
+      await _methods.invokeMethod<bool>('playKugou', {
+        'uri': uri,
+        'filename': filename,
+      }) == true;
+
+  @override
   Future<int> startWriteSession(String uri) async {
     try {
       final result = await _methods.invokeMapMethod<Object?, Object?>(
@@ -157,18 +170,34 @@ class NfcController {
   NfcController(
     this._store, {
     NfcBridge? bridge,
+    this._songClient,
     bool? supportedPlatform,
   }) : isPlatformSupported = supportedPlatform ?? Platform.isAndroid,
        _bridge = bridge ?? MethodChannelNfcBridge() {
     final saved =
         isPlatformSupported && _store.readPreference(preferenceKey) == 'true';
     _enabled = ValueNotifier<bool>(saved);
+    _writeTarget = _store.readPreference(_targetKey) == NfcWriteTarget.kugou.name
+        ? NfcWriteTarget.kugou
+        : NfcWriteTarget.easyMusic;
   }
 
   static const preferenceKey = 'nfc_play_enabled';
 
+  static const _targetKey = 'nfc_write_target';
+
+  // 只决定下一次写卡内容，不改变已写贴纸的播放行为。
+  late NfcWriteTarget _writeTarget;
+  NfcWriteTarget get writeTarget => _writeTarget;
+
+  void setWriteTarget(NfcWriteTarget target) {
+    _store.savePreference(_targetKey, target.name);
+    _writeTarget = target;
+  }
+
   final SessionStore _store;
   final NfcBridge _bridge;
+  final http.Client? _songClient;
   final bool isPlatformSupported;
 
   late final ValueNotifier<bool> _enabled;
@@ -262,6 +291,43 @@ class NfcController {
     } on Exception {
       return false;
     }
+  }
+
+  /// 概念版要求 filename。按哈希和音频编号查询，避免把易过期的地址或长歌名写入贴纸。
+  Future<String> kugouFilename(String uri) async {
+    final parts = Uri.parse(uri).pathSegments;
+    final id = parts.first;
+    final hash = parts.last;
+    final endpoint = Uri.https('m.kugou.com', '/app/i/getSongInfo.php', {
+      'cmd': 'playInfo',
+      'hash': hash,
+      'album_audio_id': id,
+    });
+    const unavailable = NfcOperationFailure('LOOKUP_FAILED', '无法核实酷狗歌曲，请检查网络后重试。');
+    final Object? data;
+    try {
+      final response = await (_songClient?.get(endpoint) ?? http.get(endpoint))
+          .timeout(const Duration(seconds: 6));
+      if (response.statusCode != 200) throw unavailable;
+      data = jsonDecode(utf8.decode(response.bodyBytes));
+    } on TimeoutException {
+      throw unavailable;
+    } on http.ClientException {
+      throw unavailable;
+    } on FormatException {
+      throw unavailable;
+    }
+    if (data case {'hash': String actual, 'album_audio_id': final audioId, 'fileName': String name}) {
+      if (actual.toUpperCase() == hash && audioId.toString() == id && name.trim().isNotEmpty) {
+        return name;
+      }
+    }
+    throw const NfcOperationFailure('INVALID_SONG', '酷狗未返回匹配的歌曲，请重新选择在线歌曲。');
+  }
+
+  Future<bool> playKugou(String uri, String filename) async {
+    if (_disposed || !_enabled.value || !uri.startsWith(NfcUriCodec.kugouPrefix)) return false;
+    return _bridge.playKugou(uri, filename);
   }
 
   /// 进入前台写卡模式，返回将写入贴纸的 NDEF 消息精确字节数。

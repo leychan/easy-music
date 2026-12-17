@@ -169,6 +169,26 @@ internal class NfcPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Event
                 pendingInitialUri = null
                 result.success(uri)
             }
+            "playKugou" -> {
+                val song = KugouSticker.parse(call.argument<String>("uri")!!)
+                val current = activity
+                if (song == null || current == null || !isAliasEnabled() || pendingWriteMessage != null) {
+                    result.success(false)
+                    return
+                }
+                val filename = call.argument<String>("filename")!!
+                // 优先标准版，仅安装概念版时改用其专用协议。
+                for (lite in listOf(false, true)) {
+                    try {
+                        current.startActivity(song.playIntent(filename, lite))
+                        result.success(true)
+                        return
+                    } catch (_: ActivityNotFoundException) {
+                        continue
+                    }
+                }
+                result.success(false)
+            }
             "startWriteSession" -> {
                 val uri = call.argument<String>("uri")
                 startWriteSession(uri, result)
@@ -183,7 +203,9 @@ internal class NfcPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Event
 
     private fun startWriteSession(rawUri: String?, result: MethodChannel.Result) {
         val parsed = rawUri?.let(Uri::parse)
-        if (rawUri.isNullOrEmpty() || parsed?.scheme != SCHEME || parsed.host != HOST) {
+        if (rawUri.isNullOrEmpty() ||
+            (KugouSticker.parse(rawUri) == null && (parsed?.scheme != SCHEME || parsed.host != HOST))
+        ) {
             result.error("INVALID_URI", "无效的 NFC 歌曲协议地址。", null)
             return
         }
@@ -224,10 +246,10 @@ internal class NfcPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Event
     }
 
     private fun buildNdefMessage(rawUri: String): NdefMessage {
-        // 两条记录：URI 协议记录 + Android Application Record (AAR)，确保碰卡直达本应用。
+        KugouSticker.parse(rawUri)?.let { return it.message() }
         val uriRecord = NdefRecord.createUri(rawUri)
-        val aarRecord = NdefRecord.createApplicationRecord(context.packageName)
-        return NdefMessage(arrayOf(uriRecord, aarRecord))
+        val aar = NdefRecord.createApplicationRecord(context.packageName)
+        return NdefMessage(arrayOf(uriRecord, aar))
     }
 
     private fun enableReaderModeOn(
@@ -483,7 +505,8 @@ internal class NfcPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Event
         } else {
             null
         }
-        val candidate = fromNdef ?: intent.dataString ?: return null
+        if (fromNdef != null) return fromNdef
+        val candidate = intent.dataString ?: return null
         val parsed = runCatching { Uri.parse(candidate) }.getOrNull() ?: return null
         if (parsed.scheme != SCHEME || parsed.host != HOST) return null
         return candidate
@@ -500,6 +523,7 @@ internal class NfcPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Event
         } ?: return null
 
         for (message in messages) {
+            KugouSticker.read(message)?.let { return it.channelUri }
             for (record in message.records) {
                 val uri = runCatching { record.toUri() }.getOrNull() ?: continue
                 if (uri.scheme == SCHEME && uri.host == HOST) {

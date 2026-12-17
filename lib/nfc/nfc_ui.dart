@@ -5,20 +5,36 @@ import 'package:material_ui/material_ui.dart';
 import '../player/track.dart';
 import '../ui/app_dialog.dart';
 import '../ui/music_toast.dart';
+import '../ui/workspace_page.dart';
 import 'nfc_controller.dart';
 import 'nfc_uri.dart';
 
-/// 设置页的「NFC 贴纸播放」总开关（仅在 Android 端展示）。
-class NfcSettingsTile extends StatefulWidget {
+class NfcSettingsTile extends StatelessWidget {
   const NfcSettingsTile({super.key, required this.nfc});
 
   final NfcController nfc;
 
   @override
-  State<NfcSettingsTile> createState() => _NfcSettingsTileState();
+  Widget build(BuildContext context) => ListTile(
+    leading: const Icon(Icons.nfc_rounded),
+    title: const Text('NFC 贴纸播放'),
+    trailing: const Icon(Icons.chevron_right_rounded),
+    onTap: () => Navigator.of(context).push<void>(MaterialPageRoute(
+      builder: (_) => _NfcSettingsPage(nfc: nfc),
+    )),
+  );
 }
 
-class _NfcSettingsTileState extends State<NfcSettingsTile>
+class _NfcSettingsPage extends StatefulWidget {
+  const _NfcSettingsPage({required this.nfc});
+
+  final NfcController nfc;
+
+  @override
+  State<_NfcSettingsPage> createState() => _NfcSettingsPageState();
+}
+
+class _NfcSettingsPageState extends State<_NfcSettingsPage>
     with WidgetsBindingObserver {
   bool _busy = false;
   bool _awaitingSystemNfc = false;
@@ -127,20 +143,56 @@ class _NfcSettingsTileState extends State<NfcSettingsTile>
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
-    if (!widget.nfc.isPlatformSupported) return const SizedBox.shrink();
-    return ValueListenableBuilder<bool>(
-      valueListenable: widget.nfc.enabled,
-      builder: (context, enabled, _) => SwitchListTile(
-        secondary: const Icon(Icons.nfc_rounded),
-        title: const Text('NFC 贴纸播放'),
-        subtitle: const Text('碰贴纸自动播放指定歌曲，开启后可在菜单中写入贴纸'),
-        value: enabled,
-        onChanged: _busy ? null : _onChanged,
-      ),
-    );
+  void _selectTarget(NfcWriteTarget? target) {
+    if (target == null || target == widget.nfc.writeTarget) return;
+    try {
+      setState(() => widget.nfc.setWriteTarget(target));
+    } on Exception {
+      showMusicNotice(context, '无法保存贴纸写入设置。');
+    }
   }
+
+  @override
+  Widget build(BuildContext context) => WorkspacePage(
+    title: const Text('NFC 贴纸播放'),
+    body: SafeArea(
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+        children: [
+          ValueListenableBuilder<bool>(
+            valueListenable: widget.nfc.enabled,
+            builder: (context, enabled, _) => SwitchListTile(
+              secondary: const Icon(Icons.nfc_rounded),
+              title: const Text('NFC 贴纸播放'),
+              subtitle: const Text('开启后可读取 Easy Music 贴纸并在歌曲菜单中写入贴纸'),
+              value: enabled,
+              onChanged: _busy ? null : _onChanged,
+            ),
+          ),
+          const Divider(),
+          const ListTile(title: Text('写入贴纸时使用'), subtitle: Text('仅影响新写入的贴纸')),
+          RadioGroup<NfcWriteTarget>(
+            groupValue: widget.nfc.writeTarget,
+            onChanged: _selectTarget,
+            child: const Column(
+              children: [
+                RadioListTile(
+                  value: NfcWriteTarget.easyMusic,
+                  title: Text('Easy Music'),
+                  subtitle: Text('打开 Easy Music 并播放所选歌曲'),
+                ),
+                RadioListTile(
+                  value: NfcWriteTarget.kugou,
+                  title: Text('酷狗音乐'),
+                  subtitle: Text('请求酷狗播放所选在线歌曲。安卓读卡需开启 Easy Music 贴纸播放，优先标准版，也支持概念版。iPhone 点通知尝试打开标准版，可能需手动播放或打开网页。'),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
 }
 
 /// 播放页顶栏的「写入 NFC 贴纸」按钮：仅在 Android 且开关已开启、且当前曲目支持稳定标识时显示。
@@ -177,7 +229,7 @@ class TrackNfcButton extends StatelessWidget {
   }
 }
 
-/// 弹出写卡引导弹窗，接管前台 NFC 读卡模式并将歌曲稳定标识写入贴纸。
+/// 弹出写卡引导弹窗，接管前台 NFC 读卡模式并按当前设置写入贴纸。
 Future<bool> showNfcWriteDialog(
   BuildContext context, {
   required NfcController nfc,
@@ -185,7 +237,10 @@ Future<bool> showNfcWriteDialog(
 }) async {
   final NfcEncodedUri encoded;
   try {
-    encoded = NfcUriCodec.encode(payload);
+    encoded = switch (nfc.writeTarget) {
+      NfcWriteTarget.easyMusic => NfcUriCodec.encode(payload),
+      NfcWriteTarget.kugou => NfcUriCodec.encodeKugouSong(payload),
+    };
   } on FormatException catch (error) {
     showMusicNotice(context, error.message);
     return false;
@@ -225,6 +280,10 @@ class _NfcWriteDialogState extends State<_NfcWriteDialog>
   StreamSubscription<NfcWriteEvent>? _subscription;
   _NfcWriteStage _stage = _NfcWriteStage.starting;
   String? _statusMessage;
+  bool _sessionStarted = false;
+
+  bool get _opensKugou => widget.encoded.uri.startsWith(NfcUriCodec.kugouPrefix);
+
   int _byteSize = 0;
   int? _tagMaxBytes;
 
@@ -257,15 +316,22 @@ class _NfcWriteDialogState extends State<_NfcWriteDialog>
   Future<void> _startSession() async {
     if (!mounted) return;
     setState(() {
+      _sessionStarted = false;
       _stage = _NfcWriteStage.starting;
       _statusMessage = null;
     });
     try {
+      if (_opensKugou) {
+        // 确认曲目可识别后才启用读卡器。用户取消时不能在后台开启写入。
+        await widget.nfc.kugouFilename(widget.encoded.uri);
+        if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      }
       final actualBytes = await widget.nfc.startWriteSession(
         widget.encoded.uri,
       );
       if (!mounted) return;
       setState(() {
+        _sessionStarted = true;
         if (actualBytes > 0) _byteSize = actualBytes;
         _stage = _NfcWriteStage.ready;
         _statusMessage = null;
@@ -355,7 +421,9 @@ class _NfcWriteDialogState extends State<_NfcWriteDialog>
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  '${widget.payload.displayArtist} · ${widget.payload.sourceLabel}',
+                  _opensKugou
+                      ? '${widget.payload.displayArtist} · 酷狗音乐'
+                      : '${widget.payload.displayArtist} · ${widget.payload.sourceLabel}',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: colors.onSurfaceVariant,
                   ),
@@ -460,7 +528,9 @@ class _NfcWriteDialogState extends State<_NfcWriteDialog>
               ),
               const SizedBox(height: 6),
               Text(
-                '无需关闭窗口，重新贴紧贴纸即可再次写入。',
+                _sessionStarted
+                    ? '无需关闭窗口，重新贴紧贴纸即可再次写入。'
+                    : '尚未写入，请关闭窗口后重试。',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: colors.onSurfaceVariant,
                 ),
@@ -507,7 +577,9 @@ class _NfcWriteDialogState extends State<_NfcWriteDialog>
               ),
               const SizedBox(height: 6),
               Text(
-                '之后用手机轻碰这张贴纸，即可直接播放这首歌。',
+                _opensKugou
+                    ? '安卓需在 Easy Music 开启贴纸播放，联网请求酷狗播放。iPhone 点按通知尝试打开酷狗标准版。'
+                    : '之后用手机轻碰这张贴纸，即可直接播放这首歌。',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: colors.onSurfaceVariant,
                 ),

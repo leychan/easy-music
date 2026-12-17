@@ -197,6 +197,18 @@ void main() {
     });
   });
 
+  test('酷狗播放拒绝不可靠的标识、本地和云盘曲目', () {
+    for (final payload in const [
+      NfcSongPayload.kugou(hash: '', albumAudioId: 1),
+      NfcSongPayload.kugou(hash: 'abc', albumAudioId: 1),
+      NfcSongPayload.kugou(hash: _sampleHash, albumAudioId: 0),
+      NfcSongPayload.local(trackId: 'local'),
+      NfcSongPayload.cloud(userid: 1, hash: _sampleHash),
+    ]) {
+      expect(() => NfcUriCodec.encodeKugouSong(payload), throwsFormatException);
+    }
+  });
+
   group('NfcController 开关门控与生命周期', () {
     test('默认关闭，关闭期间不调用任何 NFC 硬件 API 且屏蔽意外 URI', () async {
       final store = SessionStore(':memory:');
@@ -473,6 +485,21 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      expect(find.byType(RadioListTile<NfcWriteTarget>), findsNothing);
+      await tester.tap(find.text('NFC 贴纸播放'));
+      await tester.pumpAndSettle();
+      final options = find.byType(RadioListTile<NfcWriteTarget>);
+      expect(options, findsNWidgets(2));
+      expect(nfc.writeTarget, NfcWriteTarget.easyMusic);
+      await tester.tap(find.text('酷狗音乐'));
+      await tester.pumpAndSettle();
+      final restored = NfcController(store, bridge: bridge, supportedPlatform: true);
+      expect(restored.writeTarget, NfcWriteTarget.kugou);
+      await restored.dispose();
+      await tester.tap(find.text('Easy Music'));
+      await tester.pumpAndSettle();
+      expect(nfc.writeTarget, NfcWriteTarget.easyMusic);
+
       final nfcTile = find.widgetWithText(SwitchListTile, 'NFC 贴纸播放');
       expect(nfcTile, findsOneWidget);
       expect(tester.widget<SwitchListTile>(nfcTile).value, isFalse);
@@ -594,10 +621,53 @@ void main() {
       expect(find.byTooltip('写入 NFC 贴纸'), findsNothing);
     });
 
+    testWidgets('酷狗返回其他版本或用户取消核验时，不启动写卡', (tester) async {
+      final store = SessionStore(':memory:');
+      final bridge = _FakeNfcBridge();
+      final response = Completer<http.Response>();
+      final nfc = NfcController(
+        store,
+        bridge: bridge,
+        supportedPlatform: true,
+        songClient: MockClient((_) => response.future),
+      );
+      addTearDown(() async {
+        await nfc.dispose();
+        store.close();
+      });
+      await nfc.enable();
+      nfc.setWriteTarget(NfcWriteTarget.kugou);
+      await tester.pumpWidget(MaterialApp(
+        home: Builder(builder: (context) => Scaffold(
+          body: TextButton(
+            onPressed: () => showNfcWriteDialog(
+              context,
+              nfc: nfc,
+              payload: const NfcSongPayload.kugou(hash: _sampleHash, albumAudioId: 1001),
+            ),
+            child: const Text('写入'),
+          ),
+        )),
+      ));
+      await tester.tap(find.text('写入'));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      response.complete(http.Response(jsonEncode({
+        'hash': _sampleHash, 'album_audio_id': 2002, 'fileName': 'other',
+      }), 200));
+      await tester.pumpAndSettle();
+      expect(bridge.startWriteCalls, isEmpty);
+      await tester.tap(find.text('写入'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('未返回匹配的歌曲'), findsOneWidget);
+      expect(bridge.startWriteCalls, isEmpty);
+    });
+
     testWidgets('写卡弹窗覆盖就绪、只读/容量不足/移开重试、系统 NFC 关闭跳转与成功退出流程', (tester) async {
       final store = SessionStore(':memory:');
       final bridge = _FakeNfcBridge();
-      final nfc = NfcController(store, bridge: bridge, supportedPlatform: true);
+      final nfc = NfcController(store, bridge: bridge, supportedPlatform: true, songClient: _songClient());
       addTearDown(() async {
         await nfc.dispose();
         store.close();
@@ -632,7 +702,7 @@ void main() {
       await tester.tap(find.text('打开写卡'));
       await tester.pumpAndSettle();
 
-      expect(bridge.startWriteCalls.length, 1);
+      expect(bridge.startWriteCalls, [NfcUriCodec.encode(payload).uri]);
       expect(find.text('请将手机背面贴近 NFC 贴纸'), findsOneWidget);
       expect(find.text('稻香'), findsOneWidget);
 
@@ -680,12 +750,29 @@ void main() {
       await tester.tap(find.text('完成'));
       await tester.pumpAndSettle();
       expect(bridge.stopWriteCalls, greaterThanOrEqualTo(1));
+
+      nfc.setWriteTarget(NfcWriteTarget.kugou);
+      await tester.tap(find.text('打开写卡'));
+      await tester.pumpAndSettle();
+      expect(bridge.startWriteCalls.last, 'easymusic://kugou/1001/$_sampleHash');
+      expect(find.text('稻香'), findsOneWidget);
+      expect(find.text('周杰伦 · 酷狗音乐'), findsOneWidget);
+      expect(NfcUriCodec.encodeKugouSong(payload).ndefByteLength, 134);
+      bridge.emitWriteError('INSUFFICIENT_CAPACITY', '贴纸容量不足：需要 134 字节。');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('容量不足'), findsOneWidget);
+      bridge.emitWriteSuccess(byteSize: 134, maxBytes: 137);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('直接播放这首歌'), findsNothing);
+      await tester.tap(find.text('完成'));
+      await tester.pumpAndSettle();
     });
 
     testWidgets('PlayerPage 支持冷启动与热启动 NFC 派发，并遵守开关关闭门控', (tester) async {
       final store = SessionStore(':memory:');
       store.savePreference(NfcController.preferenceKey, 'true');
 
+      store.savePreference('nfc_write_target', 'kugou');
       final coldUri = NfcUriCodec.encode(
         const NfcSongPayload.kugou(
           hash: _sampleHash,
@@ -704,7 +791,7 @@ void main() {
       ).uri;
 
       final bridge = _FakeNfcBridge(initialUri: coldUri);
-      final nfc = NfcController(store, bridge: bridge, supportedPlatform: true);
+      final nfc = NfcController(store, bridge: bridge, supportedPlatform: true, songClient: _songClient());
       final account = _offlineAccount()
         ..loading = false
         ..session = _testSession(10001);
@@ -742,19 +829,43 @@ void main() {
       expect(player.tracks.value.any((t) => t.id == 'kg:$_sampleCloudHash'), isTrue);
       expect(library.playedSongs.last.hash, _sampleCloudHash);
 
+      // 写入选择不影响读卡。两首歌使用不同编号和哈希，不能走 Easy Music 播放队列。
+      nfc.setWriteTarget(NfcWriteTarget.easyMusic);
+      for (final (id, hash) in [(1001, _sampleHash), (2002, _sampleCloudHash)]) {
+        final song = NfcSongPayload.kugou(hash: hash, albumAudioId: id);
+        bridge.emitUri(NfcUriCodec.encodeKugouSong(song).uri);
+        await tester.pumpAndSettle();
+      }
+      expect(bridge.kugouCalls, [
+        ('easymusic://kugou/1001/$_sampleHash', '歌曲 1001'),
+        ('easymusic://kugou/2002/$_sampleCloudHash', '歌曲 2002'),
+      ]);
+      expect(library.playedSongs.length, 2);
+
       // 关闭 NFC 开关后，再收到 URI 不应触发任何播放。
       await nfc.disable();
       final countBefore = library.playedSongs.length;
       bridge.emitUri(coldUri);
+      bridge.emitUri('easymusic://kugou/1001/$_sampleHash');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
       expect(library.playedSongs.length, countBefore);
+      expect(bridge.kugouCalls.length, 2);
 
       // 清理 toast 定时器。
       await tester.pump(const Duration(seconds: 4));
     });
   });
 }
+
+MockClient _songClient() => MockClient((request) async {
+  final id = request.url.queryParameters['album_audio_id'];
+  return http.Response.bytes(utf8.encode(jsonEncode({
+    'hash': id == '1001' ? _sampleHash : _sampleCloudHash,
+    'album_audio_id': int.parse(id!),
+    'fileName': '歌曲 $id',
+  })), 200);
+});
 
 Account _offlineAccount() => Account(
   client: KugouClient(
@@ -858,6 +969,14 @@ class _FakeNfcBridge implements NfcBridge {
     return value;
   }
 
+  final kugouCalls = <(String, String)>[];
+
+  @override
+  Future<bool> playKugou(String uri, String filename) async {
+    kugouCalls.add((uri, filename));
+    return true;
+  }
+
   @override
   Future<int> startWriteSession(String uri) async {
     startWriteCalls.add(uri);
@@ -867,7 +986,7 @@ class _FakeNfcBridge implements NfcBridge {
     if (!systemEnabled) {
       throw const NfcOperationFailure('NFC_DISABLED', '系统 NFC 未开启，请先前往系统设置开启 NFC。');
     }
-    return NfcUriCodec.estimateNdefBytes(uri);
+    return uri.startsWith(NfcUriCodec.kugouPrefix) ? 134 : NfcUriCodec.estimateNdefBytes(uri);
   }
 
   @override

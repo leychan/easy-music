@@ -7,7 +7,9 @@ import 'package:uuid/uuid.dart';
 
 import '../account/account.dart';
 import '../music/music_library.dart';
+import '../nfc/nfc_controller.dart';
 import '../nfc/nfc_playback.dart';
+import '../nfc/nfc_uri.dart';
 import '../platform/platform.dart';
 import '../player/lyrics.dart';
 import '../player/playback.dart';
@@ -134,6 +136,18 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // 二次安全门控：仅在 NFC 贴纸播放开关处于开启状态时执行。
     if (!mounted || !player.nfc.enabled.value) return;
     final requestId = ++_nfcRequestId;
+    // 酷狗贴纸由外部客户端播放，不需要等待 Easy Music 账号恢复。
+    if (rawUri.startsWith(NfcUriCodec.kugouPrefix)) {
+      try {
+        final filename = await player.nfc.kugouFilename(rawUri);
+        if (!mounted || requestId != _nfcRequestId || !player.nfc.enabled.value) return;
+        final opened = await player.nfc.playKugou(rawUri, filename);
+        if (mounted && !opened) _showMessage('请安装支持播放链接的酷狗音乐或酷狗概念版。');
+      } on NfcOperationFailure catch (error) {
+        if (mounted && requestId == _nfcRequestId) _showMessage(error.message);
+      }
+      return;
+    }
     if (_account.loading) {
       await _waitForAccountReady();
       if (!mounted || requestId != _nfcRequestId || !player.nfc.enabled.value) return;

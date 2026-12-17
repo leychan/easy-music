@@ -220,6 +220,25 @@ class NfcEncodedUri {
 /// - 标题/歌手采用 IRI 风格编码（保留原生 UTF-8，仅转义 URI 保留字符）并按 UTF-8 字节安全截断；
 /// - 精确计入 URI Record 帧头与 Android Application Record (AAR) 字节占用。
 class NfcUriCodec {
+  // 仅在 Flutter 与原生间传递。原生将编号和哈希分别写入外部记录、通用链接。
+  static const kugouPrefix = 'easymusic://kugou/';
+
+  static NfcEncodedUri encodeKugouSong(NfcSongPayload payload) {
+    final hash = payload.hash.trim().toUpperCase();
+    if (payload.source != NfcTrackSource.kugou ||
+        payload.albumAudioId <= 0 ||
+        !_hex32Pattern.hasMatch(hash) ||
+        hash == '00000000000000000000000000000000') {
+      throw const FormatException('仅支持带有效歌曲编号和哈希的酷狗在线歌曲，未写入贴纸。');
+    }
+    return NfcEncodedUri(
+      uri: '$kugouPrefix${payload.albumAudioId}/$hash',
+      ndefByteLength: 134, // 外部记录 3 + 16 + 8，HTTPS 压缩后的 URI 记录 107。
+      titleTruncated: false,
+      artistTruncated: false,
+    );
+  }
+
   NfcUriCodec._();
 
   static const scheme = 'easymusic';
