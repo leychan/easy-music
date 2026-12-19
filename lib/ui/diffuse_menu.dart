@@ -66,6 +66,16 @@ class DiffuseMenuButton<T> extends StatelessWidget {
     final items = itemBuilder(context);
     if (items.isEmpty) return;
     final beforeGuard = captureGuard?.call();
+    final localScope =
+        context.getInheritedWidgetOfExactType<BackgroundStyleScope>();
+    final navigatorScope = navigator.context
+        .getInheritedWidgetOfExactType<BackgroundStyleScope>();
+    // 仅当触发按钮位于嵌套 BackgroundStyleScope 内时才随路由透传，
+    // 常规全局 scope 下仍直接订阅根部外观变化，避免遮蔽实时切换。
+    final capturedBackground =
+        localScope != null && !identical(localScope, navigatorScope)
+            ? (style: localScope.style, blur: localScope.blur)
+            : null;
     final selected = await navigator.push<({T value})>(
       _DiffuseMenuRoute<T>(
         anchor: anchor,
@@ -76,6 +86,7 @@ class DiffuseMenuButton<T> extends StatelessWidget {
           from: context,
           to: navigator.context,
         ),
+        capturedBackground: capturedBackground,
         disableAnimations: MediaQuery.disableAnimationsOf(context),
       ),
     );
@@ -130,6 +141,7 @@ class _DiffuseMenuRoute<T> extends PopupRoute<({T value})> {
     required this.textDirection,
     required this.barrierLabel,
     required this.capturedThemes,
+    required this.capturedBackground,
     required this.disableAnimations,
   });
 
@@ -139,6 +151,7 @@ class _DiffuseMenuRoute<T> extends PopupRoute<({T value})> {
   @override
   final String barrierLabel;
   final CapturedThemes capturedThemes;
+  final ({BackgroundStyle style, bool blur})? capturedBackground;
   final bool disableAnimations;
 
   static const _menuRadius = BorderRadius.all(Radius.circular(12));
@@ -171,6 +184,7 @@ class _DiffuseMenuRoute<T> extends PopupRoute<({T value})> {
       borderRadius: _menuRadius,
       clipBehavior: Clip.antiAlias,
       child: AppBackground(
+        diffuseEmphasis: true,
         child: Material(
           type: MaterialType.transparency,
           child: ConstrainedBox(
@@ -202,6 +216,17 @@ class _DiffuseMenuRoute<T> extends PopupRoute<({T value})> {
       curve: Curves.easeOutCubic,
       reverseCurve: Curves.easeIn,
     );
+    final background = capturedBackground;
+    final transition = capturedThemes.wrap(
+      FadeTransition(
+        opacity: curved,
+        child: ScaleTransition(
+          scale: Tween<double>(begin: 0.96, end: 1).animate(curved),
+          alignment: Alignment.topCenter,
+          child: menu,
+        ),
+      ),
+    );
     return MediaQuery.removePadding(
       context: context,
       removeTop: true,
@@ -215,16 +240,13 @@ class _DiffuseMenuRoute<T> extends PopupRoute<({T value})> {
             padding: MediaQuery.paddingOf(context),
             textDirection: textDirection,
           ),
-          child: capturedThemes.wrap(
-            FadeTransition(
-              opacity: curved,
-              child: ScaleTransition(
-                scale: Tween<double>(begin: 0.96, end: 1).animate(curved),
-                alignment: Alignment.topCenter,
-                child: menu,
-              ),
-            ),
-          ),
+          child: background == null
+              ? transition
+              : BackgroundStyleScope(
+                  style: background.style,
+                  blur: background.blur,
+                  child: transition,
+                ),
         ),
       ),
     );

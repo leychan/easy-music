@@ -30,11 +30,18 @@ class BackgroundStyleScope extends InheritedWidget {
 
 /// 页面和弹出菜单共用背景，切换样式时保留下面的页面和滚动状态。
 class AppBackground extends StatelessWidget {
-  const AppBackground({super.key, required this.child, this.borderRadius});
+  const AppBackground({
+    super.key,
+    required this.child,
+    this.borderRadius,
+    this.diffuseEmphasis = false,
+  });
 
   final Widget child;
   /// 可选圆角：仅裁切底层静态背景图，不包裹前景滚动内容，避免滚动时每帧重走大面积抗锯齿圆角裁切。
   final BorderRadius? borderRadius;
+  /// 小面积浮层菜单开启后略微提高弥散强度（深色 0.5、日间 1.08），保持配色克制自然。
+  final bool diffuseEmphasis;
 
   @override
   Widget build(BuildContext context) {
@@ -44,7 +51,11 @@ class AppBackground extends StatelessWidget {
         ? ColoredBox(color: colors.surface)
         : CustomPaint(
             isComplex: true,
-            painter: _AppBackgroundPainter(colors, style),
+            painter: _AppBackgroundPainter(
+              colors,
+              style,
+              emphasized: diffuseEmphasis,
+            ),
           );
     if (borderRadius case final radius?) {
       backdrop = ClipRRect(borderRadius: radius, child: backdrop);
@@ -61,10 +72,15 @@ class AppBackground extends StatelessWidget {
 }
 
 class _AppBackgroundPainter extends CustomPainter {
-  const _AppBackgroundPainter(this.colors, this.style);
+  const _AppBackgroundPainter(
+    this.colors,
+    this.style, {
+    this.emphasized = false,
+  });
 
   final ColorScheme colors;
   final BackgroundStyle style;
+  final bool emphasized;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -78,7 +94,9 @@ class _AppBackgroundPainter extends CustomPainter {
     canvas.drawRect(Offset.zero & size, Paint()..color = base);
     if (!diffuse) return;
 
-    final glowStrength = light ? 1.0 : 0.45;
+    final glowStrength = light
+        ? (emphasized ? 1.08 : 1.0)
+        : (emphasized ? 0.5 : 0.45);
     // 按容器宽高拉伸色斑，窄菜单和宽屏页面都能看到完整渐变。
     canvas.save();
     canvas.scale(size.width, size.height);
@@ -131,6 +149,7 @@ class _AppBackgroundPainter extends CustomPainter {
   @override
   bool shouldRepaint(_AppBackgroundPainter oldDelegate) =>
       style != oldDelegate.style ||
+      emphasized != oldDelegate.emphasized ||
       colors.brightness != oldDelegate.colors.brightness ||
       colors.surface != oldDelegate.colors.surface ||
       colors.primaryContainer != oldDelegate.colors.primaryContainer;

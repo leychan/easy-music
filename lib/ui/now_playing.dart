@@ -543,6 +543,7 @@ class _NowPlayingStageState extends State<_NowPlayingStage>
                                   ),
                                 ),
                               );
+                        final moreMenuButton = _buildStageMoreMenu(context, track);
                         if (compactStage) {
                           // 手机矮横屏去掉独立顶栏，改用左上返回 + 右上更多菜单悬浮按钮（32×32）释放纵向与左上角空间。
                           final floatingButtonStyle = IconButton.styleFrom(
@@ -553,10 +554,6 @@ class _NowPlayingStageState extends State<_NowPlayingStage>
                             iconSize: 18,
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           );
-                          final song = track == null ? null : Song.fromTrack(track);
-                          final nfcPayload = track == null
-                              ? null
-                              : NfcSongPayload.fromTrack(track);
                           return Stack(
                             fit: StackFit.expand,
                             children: [
@@ -581,59 +578,7 @@ class _NowPlayingStageState extends State<_NowPlayingStage>
                                 right: 14,
                                 child: IconButtonTheme(
                                   data: IconButtonThemeData(style: floatingButtonStyle),
-                                  child: DiffuseMenuButton<_StageMenuAction>(
-                                    tooltip: '更多操作',
-                                    icon: const Icon(Icons.more_horiz_rounded),
-                                    itemBuilder: (_) {
-                                      final sleepActive = player.sleepDeadline.value != null;
-                                      return [
-                                        if (song != null)
-                                          const DiffuseMenuItem(
-                                            value: _StageMenuAction.share,
-                                            leadingIcon: Icon(Icons.share_outlined, size: 20),
-                                            child: Text('分享歌曲'),
-                                          ),
-                                        if (nfcPayload != null &&
-                                            player.nfc.isPlatformSupported &&
-                                            player.nfc.enabled.value)
-                                          const DiffuseMenuItem(
-                                            value: _StageMenuAction.nfc,
-                                            leadingIcon: Icon(Icons.nfc_rounded, size: 20),
-                                            child: Text('写入 NFC 贴纸'),
-                                          ),
-                                        DiffuseMenuItem(
-                                          value: _StageMenuAction.sleepTimer,
-                                          leadingIcon: Icon(
-                                            sleepActive
-                                                ? Icons.bedtime_rounded
-                                                : Icons.bedtime_outlined,
-                                            size: 20,
-                                          ),
-                                          child: Text(sleepActive ? '定时暂停进行中' : '定时暂停'),
-                                        ),
-                                      ];
-                                    },
-                                    onSelected: (action) {
-                                      switch (action) {
-                                        case _StageMenuAction.share:
-                                          if (song != null) {
-                                            unawaited(shareSong(context, song, widget.library));
-                                          }
-                                        case _StageMenuAction.nfc:
-                                          if (nfcPayload != null) {
-                                            unawaited(
-                                              showNfcWriteDialog(
-                                                context,
-                                                nfc: player.nfc,
-                                                payload: nfcPayload,
-                                              ),
-                                            );
-                                          }
-                                        case _StageMenuAction.sleepTimer:
-                                          unawaited(showSleepTimerDialog(context, player));
-                                      }
-                                    },
-                                  ),
+                                  child: moreMenuButton,
                                 ),
                               ),
                             ],
@@ -701,24 +646,19 @@ class _NowPlayingStageState extends State<_NowPlayingStage>
                                       ),
                                     ),
                                   ),
-                                  // 与底栏收藏图标同尺寸，保留 IconButton 的点击范围。
+                                  // 移动端与左侧返回按钮保持柔和圆底对称，桌面端保留无底色图标样式。
                                   IconButtonTheme(
                                     data: IconButtonThemeData(
-                                      style: IconButton.styleFrom(
-                                        iconSize: 20,
-                                        foregroundColor: colors.onSurface,
-                                      ),
+                                      style: widget.mobile
+                                          ? IconButton.styleFrom(
+                                              foregroundColor: colors.onSurface,
+                                              backgroundColor: buttonBackground,
+                                            )
+                                          : IconButton.styleFrom(
+                                              foregroundColor: colors.onSurface,
+                                            ),
                                     ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        if (track != null)
-                                          TrackShareButton(track: track, library: widget.library),
-                                        if (track != null)
-                                          TrackNfcButton(track: track, nfc: player.nfc),
-                                        SleepTimerButton(player: player),
-                                      ],
-                                    ),
+                                    child: moreMenuButton,
                                   ),
                                 ],
                               ),
@@ -736,6 +676,66 @@ class _NowPlayingStageState extends State<_NowPlayingStage>
           );
         },
       ),
+    );
+  }
+
+  /// 统一构建播放页右上角「更多操作」三点菜单，供竖屏、平板、桌面与矮横屏复用同一套菜单项。
+  Widget _buildStageMoreMenu(BuildContext context, Track? track) {
+    final song = track == null ? null : Song.fromTrack(track);
+    final nfcPayload = track == null ? null : NfcSongPayload.fromTrack(track);
+    return DiffuseMenuButton<_StageMenuAction>(
+      tooltip: '更多操作',
+      icon: const Icon(Icons.more_vert_rounded),
+      itemBuilder: (_) {
+        final sleepActive = player.sleepDeadline.value != null;
+        return [
+          if (song != null)
+            const DiffuseMenuItem(
+              value: _StageMenuAction.share,
+              leadingIcon: Icon(Icons.share_outlined, size: 20),
+              child: Text('分享'),
+            ),
+          if (nfcPayload != null &&
+              player.nfc.isPlatformSupported &&
+              player.nfc.enabled.value)
+            const DiffuseMenuItem(
+              value: _StageMenuAction.nfc,
+              leadingIcon: Icon(Icons.nfc_rounded, size: 20),
+              child: Text('NFC'),
+            ),
+          DiffuseMenuItem(
+            value: _StageMenuAction.sleepTimer,
+            leadingIcon: Icon(
+              sleepActive ? Icons.bedtime_rounded : Icons.bedtime_outlined,
+              size: 20,
+              color: sleepActive
+                  ? Theme.of(context).colorScheme.primary
+                  : null,
+            ),
+            child: const Text('定时'),
+          ),
+        ];
+      },
+      onSelected: (action) {
+        switch (action) {
+          case _StageMenuAction.share:
+            if (song != null) {
+              unawaited(shareSong(context, song, widget.library));
+            }
+          case _StageMenuAction.nfc:
+            if (nfcPayload != null) {
+              unawaited(
+                showNfcWriteDialog(
+                  context,
+                  nfc: player.nfc,
+                  payload: nfcPayload,
+                ),
+              );
+            }
+          case _StageMenuAction.sleepTimer:
+            unawaited(showSleepTimerDialog(context, player));
+        }
+      },
     );
   }
 

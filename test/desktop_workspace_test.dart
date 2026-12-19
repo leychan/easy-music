@@ -23,8 +23,10 @@ import 'package:easy_music/ui/app_dialog.dart';
 import 'package:easy_music/ui/appearance.dart';
 import 'package:easy_music/ui/cover.dart';
 import 'package:easy_music/ui/cover_image.dart';
+import 'package:easy_music/nfc/nfc_ui.dart';
 import 'package:easy_music/ui/desktop_player_bar.dart';
 import 'package:easy_music/ui/desktop_workspace.dart';
+import 'package:easy_music/ui/diffuse_menu.dart';
 import 'package:easy_music/ui/discover_page.dart';
 import 'package:easy_music/ui/favorite_button.dart';
 import 'package:easy_music/ui/glass_surface.dart';
@@ -32,12 +34,14 @@ import 'package:easy_music/ui/lyrics_display.dart';
 import 'package:easy_music/ui/mini_player_bar.dart';
 import 'package:easy_music/ui/my_page.dart';
 import 'package:easy_music/ui/now_playing.dart';
+import 'package:easy_music/ui/playback_options.dart';
 import 'package:easy_music/ui/playlist_list_tile.dart';
 import 'package:easy_music/ui/player_controls.dart';
 import 'package:easy_music/ui/player_page.dart';
 import 'package:easy_music/ui/queue_panel.dart';
 import 'package:easy_music/ui/search_page.dart';
 import 'package:easy_music/ui/settings_page.dart';
+import 'package:easy_music/ui/share_actions.dart';
 import 'package:easy_music/ui/song_tile.dart';
 import 'package:easy_music/ui/workspace_page.dart';
 import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
@@ -1821,9 +1825,9 @@ void main() {
 
     await tester.tap(moreButton);
     await tester.pumpAndSettle();
-    expect(find.text('分享歌曲'), findsOneWidget);
-    expect(find.text('定时暂停'), findsOneWidget);
-    await tester.tap(find.text('定时暂停'));
+    expect(find.text('分享'), findsOneWidget);
+    expect(find.text('定时'), findsOneWidget);
+    await tester.tap(find.text('定时'));
     await tester.pumpAndSettle();
     expect(find.byType(AppDialog), findsOneWidget);
     await tester.binding.handlePopRoute();
@@ -1834,6 +1838,238 @@ void main() {
     expect(artwork, findsNothing);
     expect(lyrics, findsOneWidget);
     expect(playButton.hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('竖屏与平板播放页右上角统一为三点菜单且可正常触发操作', (tester) async {
+    final track = Track(
+      id: 'kg:A1',
+      title: '菜单测试歌曲',
+      artist: '测试歌手',
+      duration: const Duration(minutes: 3, seconds: 20),
+      source: Uri.parse('https://example.org/test.mp3'),
+      lyrics: '[00:00.00]测试歌词',
+    );
+    for (final (size, label) in const [
+      (Size(390, 760), '竖屏手机'),
+      (Size(1024, 768), '平板横屏'),
+    ]) {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await mount(
+        tester,
+        TargetPlatform.android,
+        size,
+        initialTrack: track,
+      );
+      await tester.tap(find.text('菜单测试歌曲'));
+      await tester.pumpAndSettle();
+
+      final backButton = find.byTooltip('返回播放器');
+      final moreButton = find.byTooltip('更多操作');
+      expect(moreButton.hitTestable(), findsOneWidget, reason: label);
+      expect(
+        find.descendant(
+          of: moreButton,
+          matching: find.byIcon(Icons.more_vert_rounded),
+        ),
+        findsOneWidget,
+        reason: label,
+      );
+      // 右上角不再内联铺开分享、NFC、定时暂停三个按钮。
+      expect(find.byType(TrackShareButton), findsNothing, reason: label);
+      expect(find.byType(TrackNfcButton), findsNothing, reason: label);
+      expect(find.byType(SleepTimerButton), findsNothing, reason: label);
+      // 移动端返回与三点按钮保持柔和圆底对称。
+      final backRect = tester.getRect(backButton);
+      final moreRect = tester.getRect(moreButton);
+      expect(moreRect.center.dy, closeTo(backRect.center.dy, 1.0), reason: label);
+      expect(moreRect.size, backRect.size, reason: label);
+
+      await tester.tap(moreButton);
+      await tester.pumpAndSettle();
+      expect(find.text('分享'), findsOneWidget, reason: label);
+      expect(find.text('定时'), findsOneWidget, reason: label);
+      await tester.tap(find.text('定时'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AppDialog), findsOneWidget, reason: label);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull, reason: label);
+    }
+  });
+
+  testWidgets('播放页与嵌套作用域下的更多菜单背景严格跟随外观设置（弥散/纯色）', (tester) async {
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final account = Account();
+    final library = MusicLibrary(account);
+    final appearance = Appearance(store);
+    final player = Playback(store);
+    addTearDown(account.dispose);
+    addTearDown(library.dispose);
+    addTearDown(appearance.dispose);
+    await tester.runAsync(
+      () => player.addTracks([
+        Track(
+          id: 'kg:A1',
+          title: '背景测试歌曲',
+          artist: '测试歌手',
+          source: Uri.parse('https://example.org/test.mp3'),
+        ),
+      ]),
+    );
+
+    tester.view
+      ..physicalSize = const Size(390, 760)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    ThemeData buildTheme(Brightness brightness) => ThemeData(
+      useMaterial3: true,
+      platform: TargetPlatform.android,
+      colorScheme: ColorScheme.fromSeed(
+        seedColor: Appearance.defaultColor,
+        brightness: brightness,
+        surface: brightness == Brightness.light
+            ? Appearance.daySurface
+            : Appearance.nightSurface,
+      ),
+    );
+
+    await tester.pumpWidget(
+      ValueListenableBuilder(
+        valueListenable: appearance,
+        builder: (context, options, _) => MaterialApp(
+          theme: buildTheme(Brightness.light),
+          darkTheme: buildTheme(Brightness.dark),
+          themeMode: options.mode,
+          builder: (context, child) => BackgroundStyleScope(
+            style: options.background,
+            blur: options.blur,
+            child: child!,
+          ),
+          home: NowPlayingPage(player: player, library: library),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Future<List<Color>> sampleOpenMenuPixels() async {
+      final menuBackground = find.descendant(
+        of: find.byType(CustomSingleChildLayout),
+        matching: find.byType(AppBackground),
+      );
+      expect(menuBackground, findsOneWidget);
+      expect(
+        find.descendant(
+          of: menuBackground,
+          matching: find.byType(BackdropFilter),
+        ),
+        findsNothing,
+      );
+      final rect = tester.getRect(menuBackground);
+      final layer = tester.binding.renderViews.single.debugLayer! as OffsetLayer;
+      return (await tester.runAsync(() async {
+        // 避开 12px 圆角裁切边缘与文字区域，在顶部 8px 内边距内同一水平线上采样菜单背景像素。
+        final image = await layer.toImage(
+          Rect.fromLTWH(rect.left + 16, rect.top + 4, rect.width - 32, 1),
+        );
+        final bytes = (await image.toByteData(format: ImageByteFormat.rawRgba))!;
+        final lastOffset = (image.width - 1) * 4;
+        image.dispose();
+        return [
+          for (final offset in [0, lastOffset])
+            Color.fromARGB(
+              bytes.getUint8(offset + 3),
+              bytes.getUint8(offset),
+              bytes.getUint8(offset + 1),
+              bytes.getUint8(offset + 2),
+            ),
+        ];
+      }))!;
+    }
+
+    int channelDelta(Color a, Color b) =>
+        ((a.r - b.r).abs() * 255).round() +
+        ((a.g - b.g).abs() * 255).round() +
+        ((a.b - b.b).abs() * 255).round();
+
+    // 1) 日间弥散：菜单背景存在柔和克制的弥散渐变色差，且不启用模糊滤镜。
+    appearance.update(mode: ThemeMode.light, background: BackgroundStyle.diffuse);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    final dayDiffuse = await sampleOpenMenuPixels();
+    expect(dayDiffuse.first, isNot(dayDiffuse.last));
+    expect(channelDelta(dayDiffuse.first, dayDiffuse.last), greaterThan(8));
+    expect(dayDiffuse.first.a, 1.0);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+
+    // 2) 日间纯色：菜单背景为不透明纯色表面色。
+    appearance.update(background: BackgroundStyle.solid);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    expect(await sampleOpenMenuPixels(), [
+      Appearance.daySurface,
+      Appearance.daySurface,
+    ]);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+
+    // 3) 夜间纯色与弥散：菜单背景跟随深色主题表面色与弥散渐变。
+    appearance.update(mode: ThemeMode.dark, background: BackgroundStyle.solid);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    expect(await sampleOpenMenuPixels(), [
+      Appearance.nightSurface,
+      Appearance.nightSurface,
+    ]);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+
+    appearance.update(background: BackgroundStyle.diffuse);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    final nightDiffuse = await sampleOpenMenuPixels();
+    expect(nightDiffuse.first, isNot(nightDiffuse.last));
+    expect(channelDelta(nightDiffuse.first, nightDiffuse.last), greaterThan(8));
+    expect(nightDiffuse.first.a, 1.0);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+
+    // 4) 嵌套在 Navigator 内的 BackgroundStyleScope 也能正确透传到菜单路由。
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildTheme(Brightness.light),
+        home: BackgroundStyleScope(
+          style: BackgroundStyle.solid,
+          blur: false,
+          child: Scaffold(
+            body: Center(
+              child: DiffuseMenuButton<int>(
+                tooltip: '嵌套菜单',
+                itemBuilder: (_) => const [
+                  DiffuseMenuItem(value: 1, child: Text('测试项')),
+                ],
+                onSelected: (_) {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('嵌套菜单'));
+    await tester.pumpAndSettle();
+    expect(await sampleOpenMenuPixels(), [
+      Appearance.daySurface,
+      Appearance.daySurface,
+    ]);
     expect(tester.takeException(), isNull);
   });
 

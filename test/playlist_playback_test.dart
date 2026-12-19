@@ -142,8 +142,11 @@ void main() {
     ));
     await tester.pumpAndSettle();
 
-    final share = find.byTooltip('分享歌曲');
-    await tester.tap(share);
+    expect(find.byTooltip('分享歌曲'), findsNothing);
+    final more = find.byTooltip('更多操作');
+    await tester.tap(more);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('分享'));
     await tester.pumpAndSettle();
     expect(copied.single, '${_first.title} · 歌手\n'
         'https://activity.kugou.com/share/v-98650b10/index.html?hash=ABC&album_id=42&album_audio_id=1');
@@ -155,7 +158,9 @@ void main() {
     ];
     await player.playTracks([Track(id: _second.id, title: _second.title, source: source)]);
     await tester.pumpAndSettle();
-    await tester.tap(share);
+    await tester.tap(more);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('分享'));
     await tester.pumpAndSettle();
     expect(copied.last, '${_second.title} · 未知歌手\n'
         'https://activity.kugou.com/share/v-98650b10/index.html?hash=DEF&album_id=0&album_audio_id=2');
@@ -167,7 +172,11 @@ void main() {
     ]) {
       await player.playTracks([track]);
       await tester.pumpAndSettle();
-      expect(share, findsNothing);
+      await tester.tap(more);
+      await tester.pumpAndSettle();
+      expect(find.text('分享'), findsNothing);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
     }
     await tester.pump(const Duration(seconds: 3));
   }, skip: Platform.isAndroid);

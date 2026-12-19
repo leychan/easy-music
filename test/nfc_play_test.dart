@@ -573,12 +573,22 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
       expect(find.byTooltip('写入 NFC 贴纸'), findsNothing);
+      await tester.tap(find.byTooltip('更多操作'));
+      await tester.pumpAndSettle();
+      expect(find.text('NFC'), findsNothing);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
 
-      // 开启 NFC 后播放页顶栏立即出现「写入 NFC 贴纸」按钮。
+      // 开启 NFC 后播放页不再内联平铺按钮，而是在「更多操作」菜单中显示「NFC」。
       expect(await nfc.enable(), NfcEnableResult.enabled);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
-      expect(find.byTooltip('写入 NFC 贴纸'), findsOneWidget);
+      expect(find.byTooltip('写入 NFC 贴纸'), findsNothing);
+      await tester.tap(find.byTooltip('更多操作'));
+      await tester.pumpAndSettle();
+      expect(find.text('NFC'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
 
       // 歌曲菜单中同样出现「写入 NFC 贴纸」。
       await tester.pumpWidget(
