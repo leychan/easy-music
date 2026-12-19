@@ -45,6 +45,18 @@ Future<bool> requestKaraokeMicrophonePermission() async =>
     ) ??
     false;
 
+/// 控制 Android 播放页是否忽略系统竖屏锁定并跟随传感器自动旋转。
+Future<void> setAndroidSensorAutoRotate(
+  bool enabled, {
+  bool? isAndroid,
+}) async {
+  if (!(isAndroid ?? Platform.isAndroid)) return;
+  await PlatformChannels.external.invokeMethod<void>(
+    'setSensorAutoRotate',
+    enabled,
+  );
+}
+
 /// 集中管理 Android 播放界面可见性上报与播放通知权限自动检查/刷新。
 class AndroidPlaybackLifecycleBridge {
   AndroidPlaybackLifecycleBridge({

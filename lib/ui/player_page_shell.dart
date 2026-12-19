@@ -216,6 +216,8 @@ class _PlayerMobileShellState extends State<PlayerMobileShell> {
       label: '我的',
     ),
   ];
+  static const _railWidth = 80.0;
+  static const _compactRailWidth = 68.0;
   static const _queueWidth = 312.0;
   static const _queueInset = 8.0;
 
@@ -227,9 +229,22 @@ class _PlayerMobileShellState extends State<PlayerMobileShell> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final width = MediaQuery.sizeOf(context).width - MediaQuery.viewPaddingOf(context).horizontal;
-    final tablet = theme.platform != TargetPlatform.linux && width >= 600;
-    final docked = tablet && width >= 980;
+    final size = MediaQuery.sizeOf(context);
+    final width = (size.width - MediaQuery.viewPaddingOf(context).horizontal)
+        .clamp(0.0, double.infinity);
+    final landscape = size.width > size.height;
+    // 横屏扣除挖孔/手势条后，常见手机可用宽度可能贴近或略低于 600，放宽到 540 以稳定进入平板布局。
+    final tablet =
+        theme.platform != TargetPlatform.linux &&
+        (width >= 600 || (landscape && width >= 540));
+    // 超大屏保持原有宽松停靠；手机横屏（可用宽度 >= 720）收紧侧栏与队列宽度后也常驻右侧停靠。
+    final docked = tablet && (width >= 980 || (landscape && width >= 720));
+    final railWidth = !tablet
+        ? 0.0
+        : (width >= 980 ? _railWidth : _compactRailWidth);
+    final queueWidth = width >= 980
+        ? _queueWidth
+        : (width * 0.35).clamp(248.0, 288.0);
     final phoneQueue = _showQueue && !tablet;
     final overlayQueue = _showQueue && tablet && !docked;
     final queueInset = tablet ? _queueInset : 0.0;
@@ -253,9 +268,10 @@ class _PlayerMobileShellState extends State<PlayerMobileShell> {
           child: Row(
             children: [
               SizedBox(
-                width: tablet ? 80 : 0,
+                width: railWidth,
                 child: tablet ? NavigationRail(
                   backgroundColor: Colors.transparent,
+                  minWidth: railWidth,
                   labelType: NavigationRailLabelType.all,
                   scrollable: true,
                   selectedIndex: widget.section.index,
@@ -276,7 +292,7 @@ class _PlayerMobileShellState extends State<PlayerMobileShell> {
                   children: [
                     Padding(
                       padding: EdgeInsets.only(
-                        right: _showQueue && docked ? _queueWidth + _queueInset : 0,
+                        right: _showQueue && docked ? queueWidth + _queueInset : 0,
                       ),
                       child: Visibility(
                         visible: !phoneQueue,
@@ -304,7 +320,7 @@ class _PlayerMobileShellState extends State<PlayerMobileShell> {
                         bottom: queueInset,
                         left: tablet ? null : 0,
                         right: queueInset,
-                        width: tablet ? _queueWidth : null,
+                        width: tablet ? queueWidth : null,
                         child: Material(
                           color: tablet ? colors.surfaceContainerLow : Colors.transparent,
                           borderRadius: tablet ? BorderRadius.circular(16) : null,

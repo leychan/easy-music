@@ -12,6 +12,7 @@ import 'package:easy_music/account/kugou/kugou_device.dart';
 import 'package:easy_music/main.dart';
 import 'package:easy_music/music/music_library.dart';
 import 'package:easy_music/music/song.dart';
+import 'package:easy_music/platform/platform.dart';
 import 'package:easy_music/player/audio_quality.dart';
 import 'package:easy_music/player/lyrics.dart';
 import 'package:easy_music/player/playback.dart';
@@ -36,6 +37,7 @@ import 'package:easy_music/ui/player_controls.dart';
 import 'package:easy_music/ui/player_page.dart';
 import 'package:easy_music/ui/queue_panel.dart';
 import 'package:easy_music/ui/search_page.dart';
+import 'package:easy_music/ui/settings_page.dart';
 import 'package:easy_music/ui/song_tile.dart';
 import 'package:easy_music/ui/workspace_page.dart';
 import 'package:flutter/rendering.dart' show OffsetLayer, RenderParagraph, RenderRepaintBoundary, ShaderMaskLayer;
@@ -1509,20 +1511,29 @@ void main() {
     final stage = tester.element(page);
     final track = player.tracks.value[player.index];
     expect(tester.getRect(artwork).right, lessThan(tester.getRect(lyrics).left));
-    void expectLyricsCentered() {
+    void expectLyricsCentered({bool compact = false}) {
       final bounds = tester.getRect(lyrics);
-      expect(bounds.top - safeTop, closeTo(tester.getRect(page).bottom - safeBottom - bounds.bottom, 1));
+      if (!compact) {
+        expect(bounds.top - safeTop, closeTo(tester.getRect(page).bottom - safeBottom - bounds.bottom, 1));
+      }
       expect(tester.getCenter(find.text('用于测试的歌词')).dy, closeTo(bounds.center.dy, 1));
     }
-    void expectOptionsOnLeft() {
+    void expectOptionsOnLeft({bool compact = false}) {
       final bar = find.ancestor(of: find.byTooltip('展开歌词'), matching: find.byType(Wrap)).first;
       final playerViewport = find.ancestor(
         of: find.byType(PlayerControls), matching: find.byType(SingleChildScrollView),
       ).first;
-      final topGap = tester.getRect(bar).top - tester.getRect(playerViewport).bottom;
       final bottomGap = tester.getRect(page).bottom - safeBottom - tester.getRect(bar).bottom;
-      expect(topGap, closeTo(bottomGap, 1));
-      expect(bottomGap, greaterThan(4));
+      if (compact) {
+        // 矮横屏紧凑舞台（安全区高 < 420）左栏整组垂直居中，顶/底留白对称且不贴边。
+        final topMargin = tester.getRect(artwork).top - safeTop;
+        expect(topMargin, closeTo(bottomGap, 1.5));
+        expect(bottomGap, greaterThanOrEqualTo(1.5));
+      } else {
+        final topGap = tester.getRect(bar).top - tester.getRect(playerViewport).bottom;
+        expect(topGap, closeTo(bottomGap, 1));
+        expect(bottomGap, greaterThan(4));
+      }
       for (final option in ['展开歌词', '播放速度', '首选音质', '收藏歌曲']) {
         final button = find.byTooltip(option).hitTestable();
         expect(button, findsOneWidget);
@@ -1533,17 +1544,18 @@ void main() {
     expectLyricsCentered();
     expectOptionsOnLeft();
 
+    // 660×430 扣除 40dp 竖向安全区后可用高 390dp < 420dp，进入矮横屏紧凑舞台（方案 A）。
     tester.view.physicalSize = const Size(660, 430);
     await tester.pumpAndSettle();
-    expectLyricsCentered();
-    expectOptionsOnLeft();
+    expectLyricsCentered(compact: true);
+    expectOptionsOnLeft(compact: true);
 
     tester.view.physicalSize = const Size(1024, 360);
     await tester.pumpAndSettle();
     expect(tester.element(page), same(stage));
     expect(tester.getRect(artwork).right, lessThan(tester.getRect(lyrics).left));
-    expectLyricsCentered();
-    expectOptionsOnLeft();
+    expectLyricsCentered(compact: true);
+    expectOptionsOnLeft(compact: true);
     await tester.tap(find.byTooltip('展开歌词'));
     await tester.pumpAndSettle();
     expect(artwork, findsNothing);
@@ -1557,6 +1569,576 @@ void main() {
     await tester.tap(find.byTooltip('显示封面'));
     await tester.pumpAndSettle();
     expect(tester.getRect(artwork).bottom, lessThan(tester.getRect(lyrics).top));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Android 手机横屏带挖孔安全区时稳定进入平板布局并合理停靠队列', (tester) async {
+    await mount(tester, TargetPlatform.android, const Size(640, 360));
+    addTearDown(tester.view.resetPadding);
+    Future<void> applyViewport(Size size, FakeViewPadding padding) async {
+      tester.view
+        ..physicalSize = size
+        ..padding = padding;
+      await tester.pumpAndSettle();
+    }
+
+    final rail = find.byType(NavigationRail);
+    final queueTitle = find.text('播放队列');
+    final openQueue = find.byTooltip('打开播放队列');
+
+    // 640×360 扣除 64dp 水平挖孔后可用宽 576dp：横屏仍应进入平板布局，队列以浮层展示。
+    await applyViewport(
+      const Size(640, 360),
+      const FakeViewPadding(left: 40, right: 24, top: 24),
+    );
+    expect(rail, findsOneWidget);
+    expect(find.byType(NavigationDestination), findsNothing);
+    expect(tester.getSize(rail).width, 68);
+    final discoverWidthBeforeOverlay = tester.getSize(find.byType(DiscoverPage)).width;
+    await tester.tap(openQueue);
+    await tester.pumpAndSettle();
+    expect(queueTitle, findsOneWidget);
+    expect(tester.getSize(find.byType(DiscoverPage)).width, discoverWidthBeforeOverlay);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(queueTitle, findsNothing);
+
+    // 800×360 扣除 64dp 水平挖孔后可用宽 736dp：横屏 >= 720dp 直接右侧停靠且主内容留宽充足。
+    await applyViewport(
+      const Size(800, 360),
+      const FakeViewPadding(left: 40, right: 24, top: 24),
+    );
+    await tester.tap(openQueue);
+    await tester.pumpAndSettle();
+    expect(queueTitle, findsOneWidget);
+    final discoverRect800 = tester.getRect(find.byType(DiscoverPage));
+    expect(discoverRect800.right, lessThan(tester.getTopLeft(queueTitle).dx));
+    expect(discoverRect800.width, greaterThanOrEqualTo(380));
+
+    // 860×390 扣除 72dp 水平挖孔后可用宽 788dp：切换搜索/我的仍稳定停靠且无溢出异常。
+    await applyViewport(
+      const Size(860, 390),
+      const FakeViewPadding(left: 48, right: 24, top: 24, bottom: 16),
+    );
+    await tester.tap(find.descendant(of: rail, matching: find.text('搜索')));
+    await tester.pumpAndSettle();
+    final searchRect = tester.getRect(find.byType(SearchPage));
+    expect(searchRect.right, lessThan(tester.getTopLeft(queueTitle).dx));
+    expect(searchRect.width, greaterThanOrEqualTo(420));
+    await tester.tap(find.descendant(of: rail, matching: find.text('我的')));
+    await tester.pumpAndSettle();
+    expect(tester.getRect(find.byType(MyPage)).right, lessThan(tester.getTopLeft(queueTitle).dx));
+
+    // 超大屏 1100×700 保持原有宽松侧栏（80）与队列宽度（312）。
+    await applyViewport(const Size(1100, 700), FakeViewPadding.zero);
+    expect(tester.getSize(rail).width, 80);
+
+    // 分屏极窄横屏 480×360 退回底栏避免侧栏挤压溢出。
+    await applyViewport(const Size(480, 360), FakeViewPadding.zero);
+    expect(rail, findsNothing);
+    expect(find.byType(NavigationDestination), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Android 手机矮横屏带挖孔时播放页保持双栏且封面与控件首屏完整可见', (tester) async {
+    await mount(
+      tester,
+      TargetPlatform.android,
+      const Size(640, 360),
+      initialTrack: Track(
+        id: 'kg:A1',
+        title: '横屏测试歌曲',
+        artist: '测试歌手',
+        duration: const Duration(minutes: 4, seconds: 29),
+        source: Uri.parse('https://example.org/test.mp3'),
+        lyrics: '[00:00.00]横屏首行歌词\n[00:05.00]横屏次行歌词',
+        artUri: Uri.parse('https://example.org/test-cover.png'),
+      ),
+    );
+    addTearDown(tester.view.resetPadding);
+    tester.view.padding = const FakeViewPadding(left: 40, right: 24, top: 24);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('横屏测试歌曲'));
+    await tester.pumpAndSettle();
+
+    final artwork = find.byKey(const ValueKey('now-playing-artwork'));
+    final lyrics = find.byType(SyncedLyrics);
+    final playButton = find.byTooltip('播放');
+    final backButton = find.byTooltip('返回播放器');
+    final moreButton = find.byTooltip('更多操作');
+    final seekBar = find.byType(PlaybackSeekBar);
+
+    void expectCompactTwoColumn({
+      required double screenWidth,
+      required double minCoverSize,
+      required double safeAreaTop,
+      required double safeAreaBottom,
+      required double safeAreaHeight,
+    }) {
+      expect(artwork, findsOneWidget);
+      expect(lyrics, findsOneWidget);
+      expect(backButton.hitTestable(), findsOneWidget);
+      expect(moreButton.hitTestable(), findsOneWidget);
+      final artworkRect = tester.getRect(artwork);
+      final lyricsRect = tester.getRect(lyrics);
+      final backRect = tester.getRect(backButton);
+      final moreRect = tester.getRect(moreButton);
+      final titleFinder = find.text('横屏测试歌曲');
+      final artistFinder = find.text('测试歌手');
+      final titleRect = tester.getRect(titleFinder);
+      final artistRect = tester.getRect(artistFinder);
+      final headerCenterX = (titleRect.left + artistRect.right) / 2;
+      final theme = Theme.of(tester.element(titleFinder));
+      // 方案 A 标题/歌手居中于右栏歌词正上方，无点号分隔，字号与默认行高完全沿用竖屏标题栏。
+      expect(find.text(' · '), findsNothing);
+      final titleStyle = tester.widget<Text>(titleFinder).style;
+      final artistStyle = tester.widget<Text>(artistFinder).style;
+      expect(titleStyle?.fontSize, theme.textTheme.titleLarge?.fontSize);
+      expect(artistStyle?.fontSize, theme.textTheme.titleMedium?.fontSize);
+      expect(titleStyle?.height, theme.textTheme.titleLarge?.height);
+      expect(artistStyle?.height, theme.textTheme.titleMedium?.height);
+      expect(titleStyle?.leadingDistribution, theme.textTheme.titleLarge?.leadingDistribution);
+      expect(artistStyle?.leadingDistribution, theme.textTheme.titleMedium?.leadingDistribution);
+      expect(titleRect.center.dy, closeTo(moreRect.center.dy, 1.5));
+      expect(artistRect.center.dy, closeTo(moreRect.center.dy, 1.5));
+      final seekBarRect = tester.getRect(seekBar);
+      final prevRect = tester.getRect(find.byTooltip('上一首'));
+      final playRect = tester.getRect(playButton);
+      final nextRect = tester.getRect(find.byTooltip('下一首'));
+      final sliderRect = tester.getRect(
+        find.descendant(of: seekBar, matching: find.byType(Slider)),
+      );
+      final leftTimeRect = tester.getRect(
+        find.descendant(of: seekBar, matching: find.byType(Text)).first,
+      );
+      final rightTimeRect = tester.getRect(
+        find.descendant(of: seekBar, matching: find.byType(Text)).last,
+      );
+      final optionBarRect = tester.getRect(
+        find.ancestor(of: find.byTooltip('展开歌词'), matching: find.byType(Wrap)).first,
+      );
+      final playerScroll = find.ancestor(
+        of: find.byType(PlayerControls),
+        matching: find.byType(SingleChildScrollView),
+      ).first;
+      final viewport = tester.getRect(playerScroll);
+      expect(artworkRect.right, lessThan(lyricsRect.left));
+      // 忽略左右非对称挖孔后：悬浮角标相对物理全屏对称，左栏进度条最左侧紧贴返回按钮右侧，中间栏距收窄至 18dp。
+      expect(backRect.left, closeTo(screenWidth - moreRect.right, 1.0));
+      expect(seekBarRect.left, greaterThanOrEqualTo(backRect.right));
+      expect(seekBarRect.left - backRect.right, lessThanOrEqualTo(6.0));
+      expect(lyricsRect.left - viewport.right, closeTo(18.0, 1.0));
+      // 封面保持大尺寸且与下方进度条保留 8dp 视觉呼吸间距，且不与左上悬浮返回按钮碰撞。
+      expect(artworkRect.width, greaterThanOrEqualTo(minCoverSize));
+      expect(artworkRect.left, greaterThanOrEqualTo(backRect.right));
+      expect(seekBarRect.top - artworkRect.bottom, closeTo(8, 1));
+      // 方案 A：歌名/歌手水平居中于右栏歌词正上方（对齐居中歌词），歌手在歌名右侧 8dp 且受 heading.maxWidth / 3 约束，左右对称避让「⋯」。
+      final headingMaxWidth = lyricsRect.width - 60.0;
+      expect(titleRect.left, greaterThan(artworkRect.right));
+      expect(titleRect.bottom, lessThanOrEqualTo(lyricsRect.top + 4));
+      expect(headerCenterX, closeTo(lyricsRect.center.dx, 2.0));
+      expect(artistRect.left - titleRect.right, closeTo(8.0, 1.0));
+      expect(artistRect.width, lessThanOrEqualTo(headingMaxWidth / 3 + 0.5));
+      expect(artistRect.right, lessThanOrEqualTo(moreRect.left));
+      // 进度条（26dp）、控制行（44dp）和底部操作栏按钮（38dp，未被 FittedBox 缩水）均达到舒适点按尺寸。
+      expect(seekBarRect.height, closeTo(26, 1));
+      expect(playRect.height, closeTo(44, 1));
+      expect(tester.getSize(find.byTooltip('展开歌词')).height, closeTo(38, 1));
+      expect(tester.getSize(find.byTooltip('首选音质')).height, closeTo(38, 1));
+      // 右侧歌词占据标题行下方全部剩余高度。
+      expect(lyricsRect.height, greaterThanOrEqualTo(safeAreaHeight - 50));
+      // 垂直居中校验：
+      // 1) 左栏整组（封面顶到操作栏底）在安全区内上下对称居中；
+      final topMargin = artworkRect.top - safeAreaTop;
+      final bottomMargin = safeAreaBottom - optionBarRect.bottom;
+      expect(topMargin, closeTo(bottomMargin, 2.0));
+      // 2) 上一首 / 播放 / 下一首垂直居中对齐；
+      expect(prevRect.center.dy, closeTo(playRect.center.dy, 1.0));
+      expect(nextRect.center.dy, closeTo(playRect.center.dy, 1.0));
+      // 3) 进度条左时间 / 滑轨 / 右时间垂直居中对齐；
+      expect(leftTimeRect.center.dy, closeTo(sliderRect.center.dy, 1.5));
+      expect(rightTimeRect.center.dy, closeTo(sliderRect.center.dy, 1.5));
+      // 4) 播放控制行在进度条与底部操作栏之间上下间距对称，且操作栏各按钮垂直居中对齐。
+      final aboveControls = playRect.top - seekBarRect.bottom;
+      final belowControls = optionBarRect.top - playRect.bottom;
+      expect(aboveControls, closeTo(belowControls, 2.0));
+      expect(artworkRect.top, greaterThanOrEqualTo(viewport.top - 1));
+      expect(playRect.bottom, lessThanOrEqualTo(viewport.bottom + 1));
+      for (final option in ['展开歌词', '播放速度', '首选音质', '收藏歌曲']) {
+        final button = find.byTooltip(option).hitTestable();
+        expect(button, findsOneWidget);
+        expect(tester.getCenter(button).dy, closeTo(optionBarRect.center.dy, 1.5));
+      }
+    }
+
+    // 640×360 带非对称挖孔（left: 40, right: 24）：忽略左右挖孔后全屏对称，封面 210dp（预留 8dp 呼吸间距）。
+    expectCompactTwoColumn(
+      screenWidth: 640,
+      minCoverSize: 208,
+      safeAreaTop: 24,
+      safeAreaBottom: 360,
+      safeAreaHeight: 336,
+    );
+
+    // 800×360 带非对称挖孔（left: 48, right: 16）：忽略左右挖孔后全屏对称，封面 194dp。
+    tester.view
+      ..physicalSize = const Size(800, 360)
+      ..padding = const FakeViewPadding(left: 48, right: 16, top: 24, bottom: 16);
+    await tester.pumpAndSettle();
+    expectCompactTwoColumn(
+      screenWidth: 800,
+      minCoverSize: 192,
+      safeAreaTop: 24,
+      safeAreaBottom: 344,
+      safeAreaHeight: 320,
+    );
+
+    // 860×390 带非对称挖孔（left: 48, right: 16）：忽略左右挖孔后全屏对称，封面 224dp。
+    tester.view
+      ..physicalSize = const Size(860, 390)
+      ..padding = const FakeViewPadding(left: 48, right: 16, top: 24, bottom: 16);
+    await tester.pumpAndSettle();
+    expectCompactTwoColumn(
+      screenWidth: 860,
+      minCoverSize: 222,
+      safeAreaTop: 24,
+      safeAreaBottom: 374,
+      safeAreaHeight: 350,
+    );
+
+    await tester.tap(moreButton);
+    await tester.pumpAndSettle();
+    expect(find.text('分享歌曲'), findsOneWidget);
+    expect(find.text('定时暂停'), findsOneWidget);
+    await tester.tap(find.text('定时暂停'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AppDialog), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('展开歌词'));
+    await tester.pumpAndSettle();
+    expect(artwork, findsNothing);
+    expect(lyrics, findsOneWidget);
+    expect(playButton.hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Android 设置页播放页自动旋转开关默认关闭、持久化并在播放页进出与子页覆盖时同步原生方向', (tester) async {
+    final rotateCalls = <bool>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(PlatformChannels.external, (call) async {
+          if (call.method == 'setSensorAutoRotate') {
+            rotateCalls.add(call.arguments == true);
+          }
+          return null;
+        });
+    addTearDown(
+      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(PlatformChannels.external, null),
+    );
+
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final player = await mount(
+      tester,
+      TargetPlatform.android,
+      const Size(390, 760),
+      preferences: store,
+    );
+    expect(player.nowPlayingAutoRotate.value, isFalse);
+
+    // 开关关闭时进入和退出播放页不触发传感器旋转。
+    await tester.tap(find.text('队列测试歌曲'));
+    await tester.pumpAndSettle();
+    expect(rotateCalls, isEmpty);
+    await tester.tap(find.byTooltip('返回播放器'));
+    await tester.pumpAndSettle();
+    expect(rotateCalls, isEmpty);
+
+    // 从设置页进入外观页开启开关并验证持久化到 SessionStore。
+    final account = Account();
+    final appearance = Appearance(store);
+    addTearDown(account.dispose);
+    addTearDown(appearance.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(platform: TargetPlatform.android),
+        home: SettingsPage(account: account, player: player, appearance: appearance),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final appearanceTile = find.widgetWithText(ListTile, '外观');
+    await tester.scrollUntilVisible(appearanceTile, 200);
+    await tester.tap(appearanceTile);
+    await tester.pumpAndSettle();
+    final tile = find.widgetWithText(SwitchListTile, '播放页自动旋转布局');
+    await tester.scrollUntilVisible(tile, 200);
+    await tester.ensureVisible(tile);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(tile).value, isFalse);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(player.nowPlayingAutoRotate.value, isTrue);
+
+    final restored = Playback(store);
+    expect(restored.nowPlayingAutoRotate.value, isTrue);
+
+    // 重新挂载主界面并进入播放页：开启 SENSOR；推入不透明子页时恢复 UNSPECIFIED；返回播放页再恢复 SENSOR；退出播放页恢复 UNSPECIFIED。
+    await tester.pumpWidget(const SizedBox.shrink());
+    final mountedPlayer = await mount(
+      tester,
+      TargetPlatform.android,
+      const Size(860, 390),
+      preferences: store,
+    );
+    expect(mountedPlayer.nowPlayingAutoRotate.value, isTrue);
+
+    await tester.tap(find.text('队列测试歌曲'));
+    await tester.pumpAndSettle();
+    expect(rotateCalls, [true]);
+
+    // 打开非不透明弹层（更多菜单）不取消传感器自动旋转。
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    expect(rotateCalls, [true]);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(rotateCalls, [true]);
+
+    // 推入不透明子页（模拟 MV / 歌手页）时暂停传感器自动旋转，返回后自动恢复。
+    final navigator = Navigator.of(tester.element(find.byType(NowPlayingPage)));
+    unawaited(
+      navigator.push<void>(
+        MaterialPageRoute(builder: (_) => const Scaffold(body: Text('子页面'))),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(rotateCalls, [true, false]);
+
+    navigator.pop();
+    await tester.pumpAndSettle();
+    expect(rotateCalls, [true, false, true]);
+
+    // 离开播放页回到主界面，必须恢复系统方向策略。
+    await tester.tap(find.byTooltip('返回播放器'));
+    await tester.pumpAndSettle();
+    expect(rotateCalls, [true, false, true, false]);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Android 设置页播放页屏幕常亮开关默认关闭、持久化并在播放页进出、子页覆盖与前后台切换时同步常亮', (tester) async {
+    final wakelockCalls = <bool>[];
+    NowPlayingPage.debugSetWakelock = (enabled) async => wakelockCalls.add(enabled);
+    addTearDown(() => NowPlayingPage.debugSetWakelock = null);
+
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final player = await mount(
+      tester,
+      TargetPlatform.android,
+      const Size(390, 760),
+      preferences: store,
+    );
+    expect(player.nowPlayingKeepScreenOn.value, isFalse);
+
+    // 默认关闭时进出播放页不触发屏幕常亮。
+    await tester.tap(find.text('队列测试歌曲'));
+    await tester.pumpAndSettle();
+    expect(wakelockCalls, isEmpty);
+    await tester.tap(find.byTooltip('返回播放器'));
+    await tester.pumpAndSettle();
+    expect(wakelockCalls, isEmpty);
+
+    // 从设置页进入外观页开启开关并验证持久化。
+    final account = Account();
+    final appearance = Appearance(store);
+    addTearDown(account.dispose);
+    addTearDown(appearance.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(platform: TargetPlatform.android),
+        home: SettingsPage(account: account, player: player, appearance: appearance),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final appearanceTile = find.widgetWithText(ListTile, '外观');
+    await tester.scrollUntilVisible(appearanceTile, 200);
+    await tester.tap(appearanceTile);
+    await tester.pumpAndSettle();
+    final tile = find.widgetWithText(SwitchListTile, '播放页屏幕常亮');
+    await tester.scrollUntilVisible(tile, 200);
+    await tester.ensureVisible(tile);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(tile).value, isFalse);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(player.nowPlayingKeepScreenOn.value, isTrue);
+    expect(Playback(store).nowPlayingKeepScreenOn.value, isTrue);
+
+    // 重新挂载主界面并进入播放页：开启常亮；弹层菜单不闪烁；推入不透明子页关闭；返回恢复；退后台关闭；回前台恢复；离开播放页关闭。
+    await tester.pumpWidget(const SizedBox.shrink());
+    await mount(
+      tester,
+      TargetPlatform.android,
+      const Size(860, 390),
+      preferences: store,
+    );
+    await tester.tap(find.text('队列测试歌曲'));
+    await tester.pumpAndSettle();
+    expect(wakelockCalls, [true]);
+
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    expect(wakelockCalls, [true]);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(wakelockCalls, [true]);
+
+    final navigator = Navigator.of(tester.element(find.byType(NowPlayingPage)));
+    unawaited(
+      navigator.push<void>(
+        MaterialPageRoute(builder: (_) => const Scaffold(body: Text('子页面'))),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(wakelockCalls, [true, false]);
+
+    navigator.pop();
+    await tester.pumpAndSettle();
+    expect(wakelockCalls, [true, false, true]);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    expect(wakelockCalls, [true, false, true, false]);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(wakelockCalls, [true, false, true, false, true]);
+
+    await tester.tap(find.byTooltip('返回播放器'));
+    await tester.pumpAndSettle();
+    expect(wakelockCalls, [true, false, true, false, true, false]);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('封面描边取色与调色：贴合播放页舞台背景色调且拉开可区分明度，无封面时回退主题色', () {
+    const fallback = Color(0x66888888);
+    expect(
+      computeCoverBorderColor(null, brightness: Brightness.dark, fallback: fallback),
+      fallback,
+    );
+
+    // 深色主题：描边色贴合深色舞台背景（色相接近、饱和度克制），并在背景之上轻微提亮可区分。
+    const coralCover = Color(0xFFF06070);
+    final darkBackdrop = estimateStageBackdropColor(
+      coralCover,
+      brightness: Brightness.dark,
+    );
+    final darkBackdropHsl = HSLColor.fromColor(darkBackdrop);
+    final darkBorder = computeCoverBorderColor(
+      coralCover,
+      brightness: Brightness.dark,
+      fallback: fallback,
+    );
+    final darkBorderHsl = HSLColor.fromColor(darkBorder);
+    expect(darkBorderHsl.hue, closeTo(darkBackdropHsl.hue, 2.0));
+    expect(darkBorderHsl.saturation, lessThanOrEqualTo(0.37));
+    expect(
+      darkBorderHsl.lightness - darkBackdropHsl.lightness,
+      greaterThanOrEqualTo(0.12),
+    );
+
+    // 浅色主题：描边色贴合浅色舞台背景，并在背景之下轻微压暗形成细腻卡片边。
+    const warmGoldCover = Color(0xFFE8B040);
+    final lightBackdrop = estimateStageBackdropColor(
+      warmGoldCover,
+      brightness: Brightness.light,
+    );
+    final lightBackdropHsl = HSLColor.fromColor(lightBackdrop);
+    final lightBorder = computeCoverBorderColor(
+      warmGoldCover,
+      brightness: Brightness.light,
+      fallback: fallback,
+    );
+    final lightBorderHsl = HSLColor.fromColor(lightBorder);
+    expect(lightBorderHsl.hue, closeTo(lightBackdropHsl.hue, 2.0));
+    expect(lightBorderHsl.saturation, lessThanOrEqualTo(0.37));
+    expect(
+      lightBackdropHsl.lightness - lightBorderHsl.lightness,
+      greaterThanOrEqualTo(0.12),
+    );
+
+    // 4×4 纯色 RGBA 缓冲提取出一致的代表色，全透明返回 null。
+    final rgba = Uint8List.fromList([
+      for (var i = 0; i < 16; i++) ...[0x20, 0x80, 0xC0, 0xFF],
+    ]);
+    expect(extractRepresentativeColorFromRgba(rgba, 4, 4), const Color(0xFF2080C0));
+    expect(extractRepresentativeColorFromRgba(Uint8List(64), 4, 4), isNull);
+  });
+
+  testWidgets('外观设置封面边框默认模糊边框，切换简约描边持久化并在竖屏/横屏播放页生效', (tester) async {
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final player = await mount(
+      tester,
+      TargetPlatform.android,
+      const Size(390, 760),
+      preferences: store,
+    );
+    expect(player.nowPlayingCoverBorder.value, CoverBorderStyle.blur);
+
+    final account = Account();
+    final appearance = Appearance(store);
+    addTearDown(account.dispose);
+    addTearDown(appearance.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(platform: TargetPlatform.android),
+        home: SettingsPage(account: account, player: player, appearance: appearance),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final appearanceTile = find.widgetWithText(ListTile, '外观');
+    await tester.scrollUntilVisible(appearanceTile, 200);
+    await tester.tap(appearanceTile);
+    await tester.pumpAndSettle();
+
+    final blurChip = find.widgetWithText(ChoiceChip, '模糊边框');
+    final frameChip = find.widgetWithText(ChoiceChip, '简约描边');
+    await tester.scrollUntilVisible(frameChip, 200);
+    expect(tester.widget<ChoiceChip>(blurChip).selected, isTrue);
+    expect(tester.widget<ChoiceChip>(frameChip).selected, isFalse);
+
+    await tester.tap(frameChip);
+    await tester.pumpAndSettle();
+    expect(player.nowPlayingCoverBorder.value, CoverBorderStyle.frame);
+    expect(Playback(store).nowPlayingCoverBorder.value, CoverBorderStyle.frame);
+
+    // 竖屏与矮横屏播放页均渲染简约描边容器，切回模糊边框后移除描边容器且无异常。
+    await tester.pumpWidget(const SizedBox.shrink());
+    final mountedPlayer = await mount(
+      tester,
+      TargetPlatform.android,
+      const Size(390, 760),
+      preferences: store,
+    );
+    await tester.tap(find.text('队列测试歌曲'));
+    await tester.pumpAndSettle();
+    final frame = find.byKey(const ValueKey('now-playing-artwork-frame'));
+    expect(frame, findsOneWidget);
+    final container = tester.widget<Container>(frame);
+    final fg = container.foregroundDecoration! as BoxDecoration;
+    expect(fg.border, isA<Border>());
+
+    tester.view.physicalSize = const Size(860, 390);
+    await tester.pumpAndSettle();
+    expect(frame, findsOneWidget);
+
+    mountedPlayer.setNowPlayingCoverBorder(CoverBorderStyle.blur);
+    await tester.pumpAndSettle();
+    expect(frame, findsNothing);
     expect(tester.takeException(), isNull);
   });
 

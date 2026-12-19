@@ -30,6 +30,7 @@ class PlayerControls extends StatelessWidget {
     this.track,
     this.compact = false,
     this.stage = false,
+    this.compactStage = false,
     this.showStageVolume = true,
   });
 
@@ -41,6 +42,8 @@ class PlayerControls extends StatelessWidget {
   /// 否则底部播放条会占掉太多纵向空间。
   final bool compact;
   final bool stage;
+  /// 手机矮横屏播放页使用的紧凑舞台模式：进度条时间改为内联，控制按钮同步缩小。
+  final bool compactStage;
   final bool showStageVolume;
 
   @override
@@ -93,15 +96,25 @@ class PlayerControls extends StatelessWidget {
                       track: track?.id == snapshot.data?.id ? track : null,
                       duration: snapshot.data?.duration,
                       stage: stage,
+                      compactStage: compactStage,
                     ),
                   ),
+                if (stage && compactStage) const SizedBox(height: 2),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
                     IconButton(
                       tooltip: '上一首',
-                      iconSize: stage ? 36 : 24,
+                      iconSize: stage ? (compactStage ? 28 : 36) : 24,
+                      style: stage && compactStage
+                          ? IconButton.styleFrom(
+                              minimumSize: const Size.square(38),
+                              padding: const EdgeInsets.all(5),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            )
+                          : null,
                       icon: Icon(
                         stage
                             ? Icons.fast_rewind_rounded
@@ -112,14 +125,24 @@ class PlayerControls extends StatelessWidget {
                           : () =>
                                 runPlayerAction(context, player.skipToPrevious),
                     ),
-                    if (!compact) const SizedBox(width: 12),
+                    if (!compact) SizedBox(width: stage && compactStage ? 8 : 12),
                     ValueListenableBuilder(
                       valueListenable: player.queuePreparation,
                       builder: (context, preparation, _) {
                         final preparing = preparation != null;
-                        final iconSize = stage ? 50.0 : (compact ? 22.0 : 28.0);
+                        final iconSize = stage
+                            ? (compactStage ? 38.0 : 50.0)
+                            : (compact ? 22.0 : 28.0);
                         return (stage ? IconButton.new : IconButton.filled)(
                           iconSize: iconSize,
+                          style: stage && compactStage
+                              ? IconButton.styleFrom(
+                                  minimumSize: const Size.square(44),
+                                  padding: const EdgeInsets.all(3),
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                )
+                              : null,
                           tooltip: preparing
                               ? '正在准备播放'
                               : (playing ? '暂停' : '播放'),
@@ -155,10 +178,17 @@ class PlayerControls extends StatelessWidget {
                         );
                       },
                     ),
-                    if (!compact) const SizedBox(width: 12),
+                    if (!compact) SizedBox(width: stage && compactStage ? 8 : 12),
                     IconButton(
                       tooltip: '下一首',
-                      iconSize: stage ? 36 : 24,
+                      iconSize: stage ? (compactStage ? 28 : 36) : 24,
+                      style: stage && compactStage
+                          ? IconButton.styleFrom(
+                              minimumSize: const Size.square(38),
+                              padding: const EdgeInsets.all(5),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            )
+                          : null,
                       icon: Icon(
                         stage
                             ? Icons.fast_forward_rounded
@@ -265,10 +295,16 @@ class PlaybackModeButton extends StatelessWidget {
 }
 
 class PlaybackSpeedButton extends StatelessWidget {
-  const PlaybackSpeedButton({super.key, required this.player, required this.speed});
+  const PlaybackSpeedButton({
+    super.key,
+    required this.player,
+    required this.speed,
+    this.compact = false,
+  });
 
   final Playback player;
   final double speed;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) => DiffuseMenuButton<double>(
@@ -284,8 +320,10 @@ class PlaybackSpeedButton extends StatelessWidget {
     ],
     child: Padding(
       padding: EdgeInsets.symmetric(
-        horizontal: Theme.of(context).platform == TargetPlatform.android ? 6 : 12,
-        vertical: 12,
+        horizontal: compact || Theme.of(context).platform == TargetPlatform.android
+            ? 6
+            : 12,
+        vertical: compact ? 8 : 12,
       ),
       child: FittedBox(fit: BoxFit.scaleDown, child: Text('$speed×')),
     ),
@@ -436,6 +474,7 @@ class PlaybackSeekBar extends StatefulWidget {
     this.library,
     this.track,
     this.stage = false,
+    this.compactStage = false,
   });
 
   final Playback player;
@@ -443,6 +482,7 @@ class PlaybackSeekBar extends StatefulWidget {
   final Track? track;
   final Duration? duration;
   final bool stage;
+  final bool compactStage;
 
   @override
   State<PlaybackSeekBar> createState() => _PlaybackSeekBarState();
@@ -642,9 +682,39 @@ class _PlaybackSeekBarState extends State<PlaybackSeekBar> {
                 start: chorusStart,
                 fraction: chorusStart.inMilliseconds / maximum,
               );
-        return widget.stage ? _StageSlider(child: markedSlider) : markedSlider;
+        return widget.stage
+            ? _StageSlider(compact: widget.compactStage, child: markedSlider)
+            : markedSlider;
       },
     );
+    if (widget.stage && widget.compactStage) {
+      // 手机矮横屏方案 A：歌名移至右栏后进度条增至 26dp，时间标签与滑轨保持居中对齐。
+      final timeStyle = labelStyle?.copyWith(
+        color: Theme.of(context).colorScheme.onSurfaceVariant,
+        height: 1.0,
+        leadingDistribution: TextLeadingDistribution.even,
+      );
+      return SizedBox(
+        height: 26,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            ValueListenableBuilder<({int elapsedSec, int remainingSec})>(
+              valueListenable: _timeSeconds,
+              builder: (context, times, _) => Text(
+                formatPlaybackTime(Duration(seconds: times.elapsedSec)),
+                style: timeStyle,
+              ),
+            ),
+            Expanded(child: sliderWidget),
+            Text(
+              duration == null ? '--:--' : formatPlaybackTime(duration),
+              style: timeStyle,
+            ),
+          ],
+        ),
+      );
+    }
     if (widget.stage) {
       final timeStyle = labelStyle?.copyWith(
         color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -700,9 +770,10 @@ String formatPlaybackTime(Duration time) {
 }
 
 class _StageSlider extends StatelessWidget {
-  const _StageSlider({required this.child});
+  const _StageSlider({required this.child, this.compact = false});
 
   final Widget child;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -710,7 +781,7 @@ class _StageSlider extends StatelessWidget {
     final subtle = foreground.withValues(alpha: 0.24);
     return SliderTheme(
       data: SliderTheme.of(context).copyWith(
-        trackHeight: 5,
+        trackHeight: compact ? 3.5 : 5,
         trackShape: const RoundedRectSliderTrackShape(),
         activeTrackColor: foreground,
         inactiveTrackColor: subtle,
@@ -719,7 +790,7 @@ class _StageSlider extends StatelessWidget {
         thumbColor: foreground,
         thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 4),
         overlayColor: subtle,
-        overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
+        overlayShape: RoundSliderOverlayShape(overlayRadius: compact ? 11 : 12),
       ),
       child: child,
     );

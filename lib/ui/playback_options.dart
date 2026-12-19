@@ -143,11 +143,13 @@ class QualityButton extends StatefulWidget {
     required this.player,
     required this.library,
     required this.track,
+    this.compact = false,
   });
 
   final Playback player;
   final MusicLibrary library;
   final Track? track;
+  final bool compact;
 
   @override
   State<QualityButton> createState() => _QualityButtonState();
@@ -166,7 +168,11 @@ class _QualityButtonState extends State<QualityButton> {
       AudioQuality.hifi => Icons.hd_outlined,
       null => Icons.equalizer_rounded,
     };
-    return Icon(icon, semanticLabel: quality?.label ?? '音质');
+    return Icon(
+      icon,
+      size: widget.compact ? 22 : null,
+      semanticLabel: quality?.label ?? '音质',
+    );
   }
 
   Future<void> _select(AudioQuality quality) async {
@@ -198,7 +204,7 @@ class _QualityButtonState extends State<QualityButton> {
           ),
       ],
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: EdgeInsets.all(widget.compact ? 8 : 12),
         child: _busy
             ? const SizedBox.square(
                 dimension: 16,
@@ -209,6 +215,13 @@ class _QualityButtonState extends State<QualityButton> {
     ),
   );
 }
+
+/// 弹出定时暂停设置对话框，供顶栏按钮与矮横屏更多菜单复用。
+Future<void> showSleepTimerDialog(BuildContext context, Playback player) =>
+    showDialog<void>(
+      context: context,
+      builder: (_) => _SleepTimerDialog(player: player),
+    );
 
 class SleepTimerButton extends StatelessWidget {
   const SleepTimerButton({super.key, required this.player});
@@ -224,10 +237,7 @@ class SleepTimerButton extends StatelessWidget {
         deadline == null ? Icons.bedtime_outlined : Icons.bedtime_rounded,
         color: deadline == null ? null : Theme.of(context).colorScheme.primary,
       ),
-      onPressed: () => showDialog<void>(
-        context: context,
-        builder: (_) => _SleepTimerDialog(player: player),
-      ),
+      onPressed: () => showSleepTimerDialog(context, player),
     ),
   );
 }

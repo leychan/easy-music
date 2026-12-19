@@ -34,6 +34,9 @@ typedef PlaybackUiState = ({
   bool hasNext,
 });
 
+/// 播放页封面边框样式：默认模糊羽化边缘，或切换为类似「我的」页账号卡片的简约描边。
+enum CoverBorderStyle { blur, frame }
+
 class QueuePreparation {
   const QueuePreparation(this.preview);
 
@@ -106,6 +109,18 @@ class Playback extends BaseAudioHandler {
   late final _experimentalKaraoke = ValueNotifier(
     _store.readPreference(_karaokePreference) == 'true',
   );
+  late final _nowPlayingAutoRotate = ValueNotifier(
+    _store.readPreference(_nowPlayingAutoRotatePreference) == 'true',
+  );
+  late final _nowPlayingKeepScreenOn = ValueNotifier(
+    _store.readPreference(_nowPlayingKeepScreenOnPreference) == 'true',
+  );
+  late final _nowPlayingCoverBorder = ValueNotifier(
+    _store.readPreference(_nowPlayingCoverBorderPreference) ==
+            CoverBorderStyle.frame.name
+        ? CoverBorderStyle.frame
+        : CoverBorderStyle.blur,
+  );
   late final StemMixer? stemMixer = _isAndroid
       ? StemMixer(
           onPlayback: _stems.onStemPlayback,
@@ -162,6 +177,9 @@ class Playback extends BaseAudioHandler {
 
   static const _stemButtonPreference = 'show_stem_mix_button';
   static const _karaokePreference = 'experimental_karaoke';
+  static const _nowPlayingAutoRotatePreference = 'now_playing_auto_rotate';
+  static const _nowPlayingKeepScreenOnPreference = 'now_playing_keep_screen_on';
+  static const _nowPlayingCoverBorderPreference = 'now_playing_cover_border';
   static const _toggleFavoriteAction = 'dev.easymusic.easy_music.TOGGLE_FAVORITE';
   static const _previousAction = 'dev.easymusic.easy_music.PREVIOUS';
   static const _exitAction = 'dev.easymusic.easy_music.EXIT';
@@ -389,6 +407,28 @@ class Playback extends BaseAudioHandler {
     _store.savePreference(_karaokePreference, '$enabled');
     _experimentalKaraoke.value = enabled;
     if (!enabled) await stemMixer?.setKaraoke(false);
+  }
+
+  ValueListenable<bool> get nowPlayingAutoRotate => _nowPlayingAutoRotate;
+
+  void setNowPlayingAutoRotate(bool enabled) {
+    _store.savePreference(_nowPlayingAutoRotatePreference, '$enabled');
+    _nowPlayingAutoRotate.value = enabled;
+  }
+
+  ValueListenable<bool> get nowPlayingKeepScreenOn => _nowPlayingKeepScreenOn;
+
+  void setNowPlayingKeepScreenOn(bool enabled) {
+    _store.savePreference(_nowPlayingKeepScreenOnPreference, '$enabled');
+    _nowPlayingKeepScreenOn.value = enabled;
+  }
+
+  ValueListenable<CoverBorderStyle> get nowPlayingCoverBorder =>
+      _nowPlayingCoverBorder;
+
+  void setNowPlayingCoverBorder(CoverBorderStyle style) {
+    _store.savePreference(_nowPlayingCoverBorderPreference, style.name);
+    _nowPlayingCoverBorder.value = style;
   }
 
   Future<bool> hasStemMixResources(Track track) => _stems.hasStemMixResources(track);

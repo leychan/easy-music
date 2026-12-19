@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -84,6 +85,14 @@ class MainActivity : AudioServiceActivity() {
                     "installUpdate" -> {
                         installUpdate(call.argument("path"), call.argument("version"), result)
                         return@setMethodCallHandler
+                    }
+                    "setSensorAutoRotate" -> {
+                        // 播放页开启忽略系统竖屏锁定的自动旋转时切到 SENSOR（含竖屏与左右横屏，不含倒置），关闭或离开时恢复 UNSPECIFIED。
+                        requestedOrientation = if (call.arguments == true) {
+                            ActivityInfo.SCREEN_ORIENTATION_SENSOR
+                        } else {
+                            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        }
                     }
                     "quit" -> finishAndRemoveTask()
                     else -> {

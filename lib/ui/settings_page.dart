@@ -140,7 +140,7 @@ class SettingsPage extends StatelessWidget {
               title: const Text('外观'),
               trailing: const Icon(Icons.chevron_right_rounded),
               onTap: () => Navigator.of(context).push<void>(MaterialPageRoute(
-                builder: (_) => AppearancePage(appearance: appearance),
+                builder: (_) => AppearancePage(appearance: appearance, player: player),
               )),
             ),
           const UpdateCheckTile(),

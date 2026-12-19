@@ -1,5 +1,6 @@
 import 'dart:async';
-import 'dart:ui' as ui show Image, PictureRecorder;
+import 'dart:typed_data';
+import 'dart:ui' as ui show Image, ImageByteFormat, PictureRecorder;
 import 'dart:ui' show FragmentProgram, FragmentShader, ImageFilter, TileMode;
 
 import 'package:material_ui/material_ui.dart';
@@ -7,6 +8,152 @@ import 'package:material_ui/material_ui.dart';
 import 'app_background.dart';
 import 'appearance.dart';
 import 'cover_image.dart';
+
+/// 估算播放页 `StageBackdrop` 在封面区域实际呈现的背景色调（底色与半透明遮罩合成）。
+Color estimateStageBackdropColor(
+  Color? seed, {
+  required Brightness brightness,
+  bool blur = true,
+}) {
+  final light = brightness == Brightness.light;
+  final base = (blur && seed != null)
+      ? seed
+      : (light ? const Color(0xFFF6E8DB) : const Color(0xFF352340));
+  // 复刻 StageBackdrop 居中区域（约 45% 处）的半透明遮罩参数：浅色约 90% 暖米白、深色约 76% 深紫黑。
+  final scrim = light ? const Color(0xE5FAF0E6) : const Color(0xC216121F);
+  return Color.alphaBlend(scrim, base);
+}
+
+/// 根据播放页实际呈现的舞台背景色调，计算「与背景同色系且柔和可区分」的简约描边色。
+/// 深色主题在舞台背景色调基础上轻微提亮、浅色主题轻微压暗，保留克制饱和度与磨砂卡片质感；无取色时回退主题描边色。
+Color computeCoverBorderColor(
+  Color? seed, {
+  required Brightness brightness,
+  required Color fallback,
+  bool blur = true,
+}) {
+  if (seed == null) return fallback;
+  final backdrop = estimateStageBackdropColor(
+    seed,
+    brightness: brightness,
+    blur: blur,
+  );
+  final hsl = HSLColor.fromColor(backdrop);
+  final saturation = hsl.saturation.clamp(0.08, 0.36);
+  final lightness = brightness == Brightness.dark
+      ? (hsl.lightness + 0.16).clamp(0.26, 0.44)
+      : (hsl.lightness - 0.16).clamp(0.64, 0.78);
+  return HSLColor.fromAHSL(0.78, hsl.hue, saturation, lightness).toColor();
+}
+
+/// 从缩小的 RGBA 像素缓冲（如 16×16）提取封面代表色，略微偏向外缘与有色彩像素。
+Color? extractRepresentativeColorFromRgba(
+  Uint8List rgba,
+  int width,
+  int height,
+) {
+  if (width <= 0 || height <= 0 || rgba.length < width * height * 4) {
+    return null;
+  }
+  var weightSum = 0.0;
+  var rSum = 0.0;
+  var gSum = 0.0;
+  var bSum = 0.0;
+  for (var y = 0; y < height; y++) {
+    final onEdgeY = y == 0 || y == height - 1;
+    for (var x = 0; x < width; x++) {
+      final offset = (y * width + x) * 4;
+      final a = rgba[offset + 3];
+      if (a < 128) continue;
+      final r = rgba[offset];
+      final g = rgba[offset + 1];
+      final b = rgba[offset + 2];
+      final maxChannel = r > g ? (r > b ? r : b) : (g > b ? g : b);
+      final minChannel = r < g ? (r < b ? r : b) : (g < b ? g : b);
+      final chroma = (maxChannel - minChannel) / 255.0;
+      final onEdge = onEdgeY || x == 0 || x == width - 1;
+      // 外缘像素与有一定饱和度的像素略微加权，使描边色既贴合封面边缘又不被纯灰底稀释。
+      final weight = (onEdge ? 1.5 : 1.0) * (0.6 + chroma);
+      weightSum += weight;
+      rSum += r * weight;
+      gSum += g * weight;
+      bSum += b * weight;
+    }
+  }
+  if (weightSum <= 0) return null;
+  return Color.fromARGB(
+    255,
+    (rSum / weightSum).round().clamp(0, 255),
+    (gSum / weightSum).round().clamp(0, 255),
+    (bSum / weightSum).round().clamp(0, 255),
+  );
+}
+
+/// 封面代表色内存 LRU 缓存（按封面 URL 缓存，避免切歌重复采样）。
+class _CoverBorderColorCache {
+  static const _maxEntries = 64;
+  static const _sampleDimension = 16;
+  static final _entries = <String, Color>{};
+
+  static Color? peek(String url) {
+    final color = _entries.remove(url);
+    if (color != null) _entries[url] = color;
+    return color;
+  }
+
+  static void put(String url, Color color) {
+    _entries.remove(url);
+    _entries[url] = color;
+    while (_entries.length > _maxEntries) {
+      _entries.remove(_entries.keys.first);
+    }
+  }
+
+  static Future<Color?> sampleImage(ui.Image source) async {
+    ui.Image? tiny;
+    try {
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      final dst = Rect.fromLTWH(
+        0,
+        0,
+        _sampleDimension.toDouble(),
+        _sampleDimension.toDouble(),
+      );
+      final src = Rect.fromLTWH(
+        0,
+        0,
+        source.width.toDouble(),
+        source.height.toDouble(),
+      );
+      canvas.drawImageRect(
+        source,
+        src,
+        dst,
+        Paint()..filterQuality = FilterQuality.low,
+      );
+      final picture = recorder.endRecording();
+      try {
+        tiny = await picture.toImage(_sampleDimension, _sampleDimension);
+      } finally {
+        picture.dispose();
+      }
+      final bytes = await tiny.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (bytes == null) return null;
+      return extractRepresentativeColorFromRgba(
+        bytes.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes),
+        _sampleDimension,
+        _sampleDimension,
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      tiny?.dispose();
+    }
+  }
+
+  static void clear() => _entries.clear();
+}
 
 /// 引用计数的离线预烘焙 [ui.Image] 句柄：仅当既被缓存淘汰又无组件引用时才 dispose。
 class _StageBakedImageHandle {
@@ -470,30 +617,41 @@ class NowPlayingArtwork extends StatefulWidget {
     required this.url,
     required this.size,
     required this.onTap,
+    this.framed = false,
   });
 
   final String url;
   final double size;
   final VoidCallback? onTap;
+  /// 是否使用参考「我的」页账号卡片风格的简约圆角描边，false 时保持原有模糊羽化边缘。
+  final bool framed;
 
   @visibleForTesting
   static int get bakedCacheCount => _ArtworkBakedCache.cachedCount;
 
   @visibleForTesting
-  static void clearBakedCache() => _ArtworkBakedCache.clear();
+  static void clearBakedCache() {
+    _ArtworkBakedCache.clear();
+    _CoverBorderColorCache.clear();
+  }
 
   @override
   State<NowPlayingArtwork> createState() => NowPlayingArtworkState();
 }
 
 class NowPlayingArtworkState extends State<NowPlayingArtwork> {
+  static const _frameRadius = BorderRadius.all(Radius.circular(14));
+  static const _frameBorderWidth = 1.5;
+
   ImageStream? _stream;
   ImageStreamListener? _listener;
   ImageProvider? _resolvedProvider;
   _StageBakedImageHandle? _bakedCover;
   _StageBakedImageHandle? _bakedPlaceholder;
+  Color? _sampledSeedColor;
   String _activeUrl = '';
   int _activePixels = 0;
+  bool _activeFramed = false;
   int _generation = 0;
 
   /// 仅供测试核验当前向图床/缓存请求的前景封面 ImageProvider（按物理像素宽解码）。
@@ -509,7 +667,9 @@ class NowPlayingArtworkState extends State<NowPlayingArtwork> {
   @override
   void didUpdateWidget(covariant NowPlayingArtwork oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.url != widget.url || oldWidget.size != widget.size) {
+    if (oldWidget.url != widget.url ||
+        oldWidget.size != widget.size ||
+        oldWidget.framed != widget.framed) {
       _syncArtwork();
     }
   }
@@ -520,6 +680,8 @@ class NowPlayingArtworkState extends State<NowPlayingArtwork> {
       _resolvedProvider = null;
       _activeUrl = '';
       _activePixels = 0;
+      _activeFramed = widget.framed;
+      _sampledSeedColor = null;
       _setBakedCover(null);
       _setBakedPlaceholder(null);
       return;
@@ -528,17 +690,28 @@ class NowPlayingArtworkState extends State<NowPlayingArtwork> {
     final targetPixels = (widget.size * dpr).ceil();
     final bakeSize = _ArtworkBakedCache.clampBakeSize(targetPixels);
     final url = widget.url;
+    final framed = widget.framed;
 
-    _ensurePlaceholder(bakeSize);
+    if (!framed) {
+      _ensurePlaceholder(bakeSize);
+    } else {
+      _setBakedPlaceholder(null);
+    }
 
-    if (url == _activeUrl && targetPixels == _activePixels) return;
+    if (url == _activeUrl &&
+        targetPixels == _activePixels &&
+        framed == _activeFramed) {
+      return;
+    }
     _activeUrl = url;
     _activePixels = targetPixels;
+    _activeFramed = framed;
     final generation = ++_generation;
     _detachStream();
 
     if (url.isEmpty) {
       _resolvedProvider = null;
+      _sampledSeedColor = null;
       _setBakedCover(null);
       return;
     }
@@ -548,6 +721,25 @@ class NowPlayingArtworkState extends State<NowPlayingArtwork> {
       width: targetPixels,
     );
     _resolvedProvider = provider;
+
+    if (framed) {
+      _setBakedCover(null);
+      final cachedColor = _CoverBorderColorCache.peek(url);
+      _sampledSeedColor = cachedColor;
+      if (cachedColor != null) return;
+      final stream = provider.resolve(ImageConfiguration.empty);
+      final listener = ImageStreamListener(
+        (info, _) => _onFramedCoverImage(url, generation, info),
+        onError: (_, _) {
+          if (!mounted || generation != _generation) return;
+          _detachStream();
+        },
+      );
+      _stream = stream;
+      _listener = listener;
+      stream.addListener(listener);
+      return;
+    }
 
     final key = (url, bakeSize, false);
     final cached = _ArtworkBakedCache.peek(key);
@@ -568,6 +760,28 @@ class NowPlayingArtworkState extends State<NowPlayingArtwork> {
     _stream = stream;
     _listener = listener;
     stream.addListener(listener);
+  }
+
+  void _onFramedCoverImage(String url, int generation, ImageInfo info) {
+    _detachStream();
+    unawaited(_sampleAndApplyColor(url, generation, info));
+  }
+
+  Future<void> _sampleAndApplyColor(
+    String url,
+    int generation,
+    ImageInfo info,
+  ) async {
+    Color? sampled;
+    try {
+      sampled = await _CoverBorderColorCache.sampleImage(info.image);
+    } finally {
+      info.dispose();
+    }
+    if (sampled == null) return;
+    _CoverBorderColorCache.put(url, sampled);
+    if (!mounted || generation != _generation || url != _activeUrl) return;
+    setState(() => _sampledSeedColor = sampled);
   }
 
   void _ensurePlaceholder(int bakeSize) {
@@ -647,6 +861,87 @@ class NowPlayingArtworkState extends State<NowPlayingArtwork> {
     final size = widget.size;
     // 极窄窗口可能把封面挤到零宽，此时无需加载图片或创建遮罩。
     if (size <= 0) return const SizedBox.shrink(key: ValueKey('now-playing-artwork'));
+    final placeholder = DecoratedBox(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFFAF5573), Color(0xFF452742)],
+        ),
+      ),
+      child: Center(
+        child: Icon(
+          Icons.music_note_rounded,
+          color: Colors.white70,
+          size: size * 0.31,
+        ),
+      ),
+    );
+    if (widget.framed) {
+      final theme = Theme.of(context);
+      final colors = theme.colorScheme;
+      final dark = theme.brightness == Brightness.dark;
+      final fallbackBorder = colors.onSurfaceVariant.withValues(
+        alpha: dark ? 0.42 : 0.34,
+      );
+      final borderColor = computeCoverBorderColor(
+        _sampledSeedColor,
+        brightness: theme.brightness,
+        fallback: fallbackBorder,
+        blur: BackgroundStyleScope.blurEnabled(context),
+      );
+      final provider = _resolvedProvider;
+      final image = provider == null
+          ? placeholder
+          : Image(
+              image: provider,
+              width: size,
+              height: size,
+              fit: BoxFit.cover,
+              filterQuality: FilterQuality.medium,
+              frameBuilder: (context, child, frame, wasSynchronouslyLoaded) =>
+                  wasSynchronouslyLoaded || frame != null ? child : placeholder,
+              errorBuilder: (context, error, stackTrace) => placeholder,
+            );
+      // 参照「我的」页账号卡片（Card 圆角与微阴影），配合封面同色系但可区分的 1.5dp 前景描边。
+      final framedCover = RepaintBoundary(
+        child: Container(
+          key: const ValueKey('now-playing-artwork-frame'),
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            borderRadius: _frameRadius,
+            boxShadow: [
+              BoxShadow(
+                color: colors.shadow.withValues(alpha: dark ? 0.34 : 0.16),
+                blurRadius: 14,
+                offset: const Offset(0, 4),
+              ),
+            ],
+          ),
+          foregroundDecoration: BoxDecoration(
+            borderRadius: _frameRadius,
+            border: Border.all(color: borderColor, width: _frameBorderWidth),
+          ),
+          child: ClipRRect(borderRadius: _frameRadius, child: image),
+        ),
+      );
+      return SizedBox(
+        key: const ValueKey('now-playing-artwork'),
+        width: size,
+        height: size,
+        child: widget.onTap == null
+            ? framedCover
+            : Tooltip(
+                message: '点击封面展开歌词',
+                child: InkWell(
+                  borderRadius: _frameRadius,
+                  onTap: widget.onTap,
+                  child: framedCover,
+                ),
+              ),
+      );
+    }
     final baked = _bakedCover?.image ?? _bakedPlaceholder?.image;
     final Widget content;
     if (baked != null) {
@@ -659,22 +954,6 @@ class NowPlayingArtworkState extends State<NowPlayingArtwork> {
         filterQuality: FilterQuality.medium,
       );
     } else {
-      final placeholder = DecoratedBox(
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [Color(0xFFAF5573), Color(0xFF452742)],
-          ),
-        ),
-        child: Center(
-          child: Icon(
-            Icons.music_note_rounded,
-            color: Colors.white70,
-            size: size * 0.31,
-          ),
-        ),
-      );
       content = _ArtworkEdgeFade(child: placeholder);
     }
     final cover = RepaintBoundary(child: content);

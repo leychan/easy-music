@@ -3,6 +3,7 @@ import 'dart:io' show Platform;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../player/playback.dart';
 import '../player/session_store.dart';
 import 'app_background.dart';
 import 'linux_autostart.dart';
@@ -101,8 +102,9 @@ void _updateAppearance(
 }
 
 class AppearancePage extends StatelessWidget {
-  const AppearancePage({super.key, required this.appearance});
+  const AppearancePage({super.key, required this.appearance, this.player});
   final Appearance appearance;
+  final Playback? player;
 
   @override
   Widget build(BuildContext context) => WorkspacePage(
@@ -178,6 +180,82 @@ class AppearancePage extends StatelessWidget {
                   ),
               ],
             ),
+            if (player case final playback?) ...[
+              const SizedBox(height: 20),
+              Text('播放页', style: Theme.of(context).textTheme.titleMedium),
+              const SizedBox(height: 8),
+              ValueListenableBuilder<CoverBorderStyle>(
+                valueListenable: playback.nowPlayingCoverBorder,
+                builder: (context, style, _) => Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '封面边框',
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        for (final (value, label) in const [
+                          (CoverBorderStyle.blur, '模糊边框'),
+                          (CoverBorderStyle.frame, '简约描边'),
+                        ])
+                          ChoiceChip(
+                            label: Text(label),
+                            selected: style == value,
+                            onSelected: (selected) {
+                              if (!selected) return;
+                              try {
+                                playback.setNowPlayingCoverBorder(value);
+                              } on Exception {
+                                showMusicNotice(context, '无法保存封面边框设置。');
+                              }
+                            },
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              if (Platform.isAndroid ||
+                  Theme.of(context).platform == TargetPlatform.android) ...[
+                ValueListenableBuilder(
+                  valueListenable: playback.nowPlayingAutoRotate,
+                  builder: (context, enabled, _) => SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('播放页自动旋转布局'),
+                    subtitle: const Text('开启后在播放页忽略系统竖屏锁定，随手机方向切换横竖屏布局'),
+                    value: enabled,
+                    onChanged: (value) {
+                      try {
+                        playback.setNowPlayingAutoRotate(value);
+                      } on Exception {
+                        showMusicNotice(context, '无法保存播放页自动旋转设置。');
+                      }
+                    },
+                  ),
+                ),
+                ValueListenableBuilder(
+                  valueListenable: playback.nowPlayingKeepScreenOn,
+                  builder: (context, enabled, _) => SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('播放页屏幕常亮'),
+                    subtitle: const Text('开启后在播放页保持屏幕常亮，离开播放页后恢复系统息屏'),
+                    value: enabled,
+                    onChanged: (value) {
+                      try {
+                        playback.setNowPlayingKeepScreenOn(value);
+                      } on Exception {
+                        showMusicNotice(context, '无法保存播放页屏幕常亮设置。');
+                      }
+                    },
+                  ),
+                ),
+              ],
+            ],
           ],
         ),
       ),

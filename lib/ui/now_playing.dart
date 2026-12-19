@@ -1,13 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../music/music_library.dart';
 import '../music/song.dart';
 import '../nfc/nfc_ui.dart';
+import '../nfc/nfc_uri.dart';
+import '../platform/platform.dart';
 import '../player/lyrics.dart';
 import '../player/playback.dart';
 import '../player/track.dart';
@@ -115,6 +119,8 @@ class NowPlayingPage extends StatelessWidget {
   final ({String title, Future<PlaybackOutcome> result})? openingPlayback;
 
   static const routeName = '/now-playing';
+  @visibleForTesting
+  static Future<void> Function(bool enable)? debugSetWakelock;
 
   static Route<void> route({
     required Playback player,
@@ -190,12 +196,104 @@ class _NowPlayingStage extends StatefulWidget {
   State<_NowPlayingStage> createState() => _NowPlayingStageState();
 }
 
-class _NowPlayingStageState extends State<_NowPlayingStage> {
+class _NowPlayingStageState extends State<_NowPlayingStage>
+    with WidgetsBindingObserver {
   bool _pickingLyrics = false;
   // 用局部 ValueNotifier 仅切换底层 TickerMode，打开/关闭队列浮层时不重建整张播放页。
   final _queueSheetOpen = ValueNotifier<bool>(false);
   bool? _showLyrics;
+  bool _sensorAutoRotateActive = false;
+  bool _wakelockActive = false;
+  bool _isAndroidPlatform = false;
+  bool _routeVisible = true;
+  bool _appInForeground = true;
   Playback get player => widget.player;
+
+  static bool _isForegroundLifecycle(AppLifecycleState? state) =>
+      state == null || state == AppLifecycleState.resumed;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _appInForeground = _isForegroundLifecycle(
+      WidgetsBinding.instance.lifecycleState,
+    );
+    player.nowPlayingAutoRotate.addListener(_syncSensorAutoRotate);
+    player.nowPlayingKeepScreenOn.addListener(_syncWakelock);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _appInForeground = _isForegroundLifecycle(state);
+    _syncWakelock();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _isAndroidPlatform = Theme.of(context).platform == TargetPlatform.android;
+    // 仅在被不透明子页（如歌手页、MV 页）覆盖时暂停传感器旋转与屏幕常亮，弹层/菜单不触发回切。
+    _routeVisible = TickerMode.valuesOf(context).enabled;
+    _syncSensorAutoRotate();
+    _syncWakelock();
+  }
+
+  @override
+  void didUpdateWidget(covariant _NowPlayingStage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.player != widget.player) {
+      oldWidget.player.nowPlayingAutoRotate.removeListener(_syncSensorAutoRotate);
+      oldWidget.player.nowPlayingKeepScreenOn.removeListener(_syncWakelock);
+      widget.player.nowPlayingAutoRotate.addListener(_syncSensorAutoRotate);
+      widget.player.nowPlayingKeepScreenOn.addListener(_syncWakelock);
+    }
+    _syncSensorAutoRotate();
+    _syncWakelock();
+  }
+
+  void _syncSensorAutoRotate() {
+    final desired =
+        widget.mobile &&
+        _isAndroidPlatform &&
+        _routeVisible &&
+        player.nowPlayingAutoRotate.value;
+    if (desired == _sensorAutoRotateActive) return;
+    _sensorAutoRotateActive = desired;
+    unawaited(_applySensorAutoRotate(desired));
+  }
+
+  Future<void> _applySensorAutoRotate(bool enabled) async {
+    try {
+      await setAndroidSensorAutoRotate(enabled, isAndroid: _isAndroidPlatform);
+    } catch (_) {
+      // 测试环境或宿主未实现通道时静默忽略，不影响播放页交互。
+    }
+  }
+
+  void _syncWakelock() {
+    final desired =
+        widget.mobile &&
+        _routeVisible &&
+        _appInForeground &&
+        player.nowPlayingKeepScreenOn.value;
+    if (desired == _wakelockActive) return;
+    _wakelockActive = desired;
+    unawaited(_applyWakelock(desired));
+  }
+
+  Future<void> _applyWakelock(bool enabled) async {
+    try {
+      final override = NowPlayingPage.debugSetWakelock;
+      if (override != null) {
+        await override(enabled);
+      } else {
+        await WakelockPlus.toggle(enable: enabled);
+      }
+    } catch (_) {
+      // 平台不支持或测试环境未注册插件时静默忽略，不影响播放页交互。
+    }
+  }
 
   Future<void> _openQueueSheet() async {
     if (_queueSheetOpen.value) return;
@@ -209,6 +307,17 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    player.nowPlayingAutoRotate.removeListener(_syncSensorAutoRotate);
+    player.nowPlayingKeepScreenOn.removeListener(_syncWakelock);
+    if (_sensorAutoRotateActive) {
+      _sensorAutoRotateActive = false;
+      unawaited(_applySensorAutoRotate(false));
+    }
+    if (_wakelockActive) {
+      _wakelockActive = false;
+      unawaited(_applyWakelock(false));
+    }
     _queueSheetOpen.dispose();
     super.dispose();
   }
@@ -255,6 +364,18 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
               if (name.isNotEmpty && name != '未知歌手') name,
           }.toList();
           final artwork = resolveCoverUrl(track?.artUri?.toString() ?? '', 480);
+          final mediaSize = MediaQuery.sizeOf(context);
+          final mediaPadding = MediaQuery.paddingOf(context);
+          final safeWidth = (mediaSize.width - mediaPadding.horizontal)
+              .clamp(0.0, double.infinity);
+          final safeHeight = (mediaSize.height - mediaPadding.vertical)
+              .clamp(0.0, double.infinity);
+          // 手机矮横屏忽略左右挖孔安全区，避免非对称挖孔把双栏整体推偏；仍保留上下状态栏与手势条避让。
+          final ignoreHorizontalCutout =
+              widget.mobile &&
+              mediaSize.width > mediaSize.height &&
+              safeHeight < 420 &&
+              (mediaSize.width >= 660 || safeWidth >= 540);
           return Theme(
             data: stageTheme,
             child: Material(
@@ -264,9 +385,18 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                 children: [
                   StageBackdrop(artwork: artwork),
                   SafeArea(
+                    left: !ignoreHorizontalCutout,
+                    right: !ignoreHorizontalCutout,
                     child: LayoutBuilder(
                       builder: (context, constraints) {
-                        final wide = constraints.maxWidth >= 660;
+                        final landscape =
+                            constraints.maxWidth > constraints.maxHeight;
+                        // 手机横屏扣除挖孔安全区后可能贴近或略低于 660，横屏放宽到 540 以稳定保持双栏。
+                        final wide =
+                            constraints.maxWidth >= 660 ||
+                            (landscape && constraints.maxWidth >= 540);
+                        final compactStage =
+                            widget.mobile && wide && constraints.maxHeight < 420;
                         // 宽屏默认并排显示，Android 的歌词入口仍可直接展开歌词。
                         final showLyrics =
                             track != null &&
@@ -286,7 +416,10 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                         );
                         final optionsOnLeft = widget.mobile && wide && track != null && !showLyrics;
                         final quality = QualityButton(
-                          player: player, library: widget.library, track: track,
+                          player: player,
+                          library: widget.library,
+                          track: track,
+                          compact: compactStage,
                         );
                         final options = [
                           IconButton(
@@ -306,7 +439,11 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                             mode: state.repeatMode,
                             shuffleMode: state.shuffleMode,
                           ),
-                          PlaybackSpeedButton(player: player, speed: state.speed),
+                          PlaybackSpeedButton(
+                            player: player,
+                            speed: state.speed,
+                            compact: compactStage,
+                          ),
                           quality,
                           FavoriteButton.track(library: widget.library, track: track),
                           if (track != null && player.stemMixer != null)
@@ -322,14 +459,39 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                             onPressed: _openQueueSheet,
                           ),
                         ];
+                        final compactOptions =
+                            compactStage || constraints.maxWidth < 760;
                         final optionBar = optionsOnLeft
-                            ? Wrap(
-                                alignment: WrapAlignment.center,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: options,
+                            ? IconButtonTheme(
+                                data: compactOptions
+                                    ? IconButtonThemeData(
+                                        style: IconButton.styleFrom(
+                                          foregroundColor: colors.onSurface,
+                                          minimumSize: const Size.square(38),
+                                          padding: const EdgeInsets.all(6),
+                                          iconSize: compactStage ? 22 : 20,
+                                          tapTargetSize:
+                                              MaterialTapTargetSize.shrinkWrap,
+                                        ),
+                                      )
+                                    : stageTheme.iconButtonTheme,
+                                // 矮横屏方案 A 左侧操作栏固定单行 40dp，搭配紧凑版音质/倍速按钮避免被 FittedBox 缩水。
+                                child: SizedBox(
+                                  height: compactStage ? 40 : null,
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    child: Wrap(
+                                      alignment: WrapAlignment.center,
+                                      crossAxisAlignment: WrapCrossAlignment.center,
+                                      children: options,
+                                    ),
+                                  ),
+                                ),
                               )
                             : Padding(
-                                padding: const EdgeInsets.only(bottom: 4),
+                                padding: EdgeInsets.only(
+                                  bottom: compactStage ? 2 : 4,
+                                ),
                                 // 极窄屏幕同时显示全部按钮时整体轻微缩放，避免底部工具栏溢出。
                                 child: FittedBox(
                                   fit: BoxFit.scaleDown,
@@ -339,6 +501,144 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                                   ),
                                 ),
                               );
+                        final title = openingTitle ?? track?.title ?? '尚未选择音乐';
+                        final stageBody = openingTitle != null
+                            ? const Expanded(
+                                child: Center(
+                                  child: CircularProgressIndicator(
+                                    semanticsLabel: '正在准备播放',
+                                  ),
+                                ),
+                              )
+                            : Expanded(
+                                // 打开播放队列浮层时局部暂停底层舞台的逐字歌词动画并屏蔽底层语义节点，
+                                // 避免后台重绘和无障碍树遍历与队列 120Hz 滑动抢占主线程，且不触发整页重建。
+                                child: ValueListenableBuilder<bool>(
+                                  valueListenable: _queueSheetOpen,
+                                  builder: (context, sheetOpen, child) => ExcludeSemantics(
+                                    excluding: sheetOpen,
+                                    child: TickerMode(
+                                      enabled: !sheetOpen && TickerMode.valuesOf(context).enabled,
+                                      child: child!,
+                                    ),
+                                  ),
+                                  child: _NowPlaying(
+                                    track: track,
+                                    title: title,
+                                    artist: artist,
+                                    artwork: artwork,
+                                    playing: state.playing,
+                                    player: player,
+                                    library: widget.library,
+                                    onPickLyrics: _pickLyrics,
+                                    onLoadOnlineLyrics: _loadOnlineLyrics,
+                                    onToggleLyrics: toggleLyrics,
+                                    onOpenArtist: artists.isEmpty ? null : openArtist,
+                                    mobile: widget.mobile,
+                                    wide: wide,
+                                    compactStage: compactStage,
+                                    showLyrics: showLyrics,
+                                    safeAreaHeight: constraints.maxHeight,
+                                    options: optionsOnLeft ? optionBar : null,
+                                  ),
+                                ),
+                              );
+                        if (compactStage) {
+                          // 手机矮横屏去掉独立顶栏，改用左上返回 + 右上更多菜单悬浮按钮（32×32）释放纵向与左上角空间。
+                          final floatingButtonStyle = IconButton.styleFrom(
+                            foregroundColor: colors.onSurface,
+                            backgroundColor: buttonBackground,
+                            minimumSize: const Size.square(32),
+                            padding: const EdgeInsets.all(4),
+                            iconSize: 18,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          );
+                          final song = track == null ? null : Song.fromTrack(track);
+                          final nfcPayload = track == null
+                              ? null
+                              : NfcSongPayload.fromTrack(track);
+                          return Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              Column(
+                                children: [
+                                  stageBody,
+                                  if (openingTitle == null && !optionsOnLeft) optionBar,
+                                ],
+                              ),
+                              Positioned(
+                                top: 4,
+                                left: 14,
+                                child: IconButton(
+                                  tooltip: '返回播放器',
+                                  icon: const BackButtonIcon(),
+                                  style: floatingButtonStyle,
+                                  onPressed: () => Navigator.of(context).maybePop(),
+                                ),
+                              ),
+                              Positioned(
+                                top: 4,
+                                right: 14,
+                                child: IconButtonTheme(
+                                  data: IconButtonThemeData(style: floatingButtonStyle),
+                                  child: DiffuseMenuButton<_StageMenuAction>(
+                                    tooltip: '更多操作',
+                                    icon: const Icon(Icons.more_horiz_rounded),
+                                    itemBuilder: (_) {
+                                      final sleepActive = player.sleepDeadline.value != null;
+                                      return [
+                                        if (song != null)
+                                          const DiffuseMenuItem(
+                                            value: _StageMenuAction.share,
+                                            leadingIcon: Icon(Icons.share_outlined, size: 20),
+                                            child: Text('分享歌曲'),
+                                          ),
+                                        if (nfcPayload != null &&
+                                            player.nfc.isPlatformSupported &&
+                                            player.nfc.enabled.value)
+                                          const DiffuseMenuItem(
+                                            value: _StageMenuAction.nfc,
+                                            leadingIcon: Icon(Icons.nfc_rounded, size: 20),
+                                            child: Text('写入 NFC 贴纸'),
+                                          ),
+                                        DiffuseMenuItem(
+                                          value: _StageMenuAction.sleepTimer,
+                                          leadingIcon: Icon(
+                                            sleepActive
+                                                ? Icons.bedtime_rounded
+                                                : Icons.bedtime_outlined,
+                                            size: 20,
+                                          ),
+                                          child: Text(sleepActive ? '定时暂停进行中' : '定时暂停'),
+                                        ),
+                                      ];
+                                    },
+                                    onSelected: (action) {
+                                      switch (action) {
+                                        case _StageMenuAction.share:
+                                          if (song != null) {
+                                            unawaited(shareSong(context, song, widget.library));
+                                          }
+                                        case _StageMenuAction.nfc:
+                                          if (nfcPayload != null) {
+                                            unawaited(
+                                              showNfcWriteDialog(
+                                                context,
+                                                nfc: player.nfc,
+                                                payload: nfcPayload,
+                                              ),
+                                            );
+                                          }
+                                        case _StageMenuAction.sleepTimer:
+                                          unawaited(showSleepTimerDialog(context, player));
+                                      }
+                                    },
+                                  ),
+                                ),
+                              ),
+                            ],
+                          );
+                        }
                         return Column(
                           children: [
                             Padding(
@@ -365,7 +665,7 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                                         children: [
                                           Flexible(
                                             child: artistLink(
-                                              openingTitle ?? track?.title ?? '尚未选择音乐',
+                                              title,
                                               stageTheme
                                                   .textTheme
                                                   .titleLarge
@@ -423,44 +723,7 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
                                 ],
                               ),
                             ),
-                            if (openingTitle != null)
-                              const Expanded(
-                                child: Center(
-                                  child: CircularProgressIndicator(
-                                    semanticsLabel: '正在准备播放',
-                                  ),
-                                ),
-                              )
-                            else
-                              Expanded(
-                                // 打开播放队列浮层时局部暂停底层舞台的逐字歌词动画并屏蔽底层语义节点，
-                                // 避免后台重绘和无障碍树遍历与队列 120Hz 滑动抢占主线程，且不触发整页重建。
-                                child: ValueListenableBuilder<bool>(
-                                  valueListenable: _queueSheetOpen,
-                                  builder: (context, sheetOpen, child) => ExcludeSemantics(
-                                    excluding: sheetOpen,
-                                    child: TickerMode(
-                                      enabled: !sheetOpen && TickerMode.valuesOf(context).enabled,
-                                      child: child!,
-                                    ),
-                                  ),
-                                  child: _NowPlaying(
-                                    track: track,
-                                    artwork: artwork,
-                                    playing: state.playing,
-                                    player: player,
-                                    library: widget.library,
-                                    onPickLyrics: _pickLyrics,
-                                    onLoadOnlineLyrics: _loadOnlineLyrics,
-                                    onToggleLyrics: toggleLyrics,
-                                    mobile: widget.mobile,
-                                    wide: wide,
-                                    showLyrics: showLyrics,
-                                    safeAreaHeight: constraints.maxHeight,
-                                    options: optionsOnLeft ? optionBar : null,
-                                  ),
-                                ),
-                              ),
+                            stageBody,
                             if (openingTitle == null && !optionsOnLeft) optionBar,
                           ],
                         );
@@ -566,12 +829,20 @@ class _NowPlayingStageState extends State<_NowPlayingStage> {
   }
 }
 
+enum _StageMenuAction { share, nfc, sleepTimer }
+
 class _ArtistLink extends StatelessWidget {
-  const _ArtistLink({required this.text, required this.style, required this.onTap});
+  const _ArtistLink({
+    required this.text,
+    required this.style,
+    required this.onTap,
+    this.compact = false,
+  });
 
   final String text;
   final TextStyle? style;
   final VoidCallback? onTap;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -586,7 +857,7 @@ class _ArtistLink extends StatelessWidget {
           borderRadius: BorderRadius.circular(8),
           onTap: onTap,
           child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 48),
+            constraints: BoxConstraints(minHeight: compact ? 30 : 48),
             child: Align(
               alignment: AlignmentDirectional.centerStart,
               widthFactor: 1,
@@ -604,6 +875,8 @@ enum _LyricAction { file, online }
 class _NowPlaying extends StatefulWidget {
   const _NowPlaying({
     required this.track,
+    required this.title,
+    required this.artist,
     required this.artwork,
     required this.playing,
     required this.player,
@@ -611,14 +884,18 @@ class _NowPlaying extends StatefulWidget {
     required this.onPickLyrics,
     required this.onLoadOnlineLyrics,
     required this.onToggleLyrics,
+    required this.onOpenArtist,
     required this.mobile,
     required this.wide,
+    required this.compactStage,
     required this.showLyrics,
     required this.safeAreaHeight,
     required this.options,
   });
 
   final Track? track;
+  final String title;
+  final String artist;
   final String artwork;
   final bool playing;
   final Playback player;
@@ -626,8 +903,10 @@ class _NowPlaying extends StatefulWidget {
   final ValueChanged<Track> onPickLyrics;
   final ValueChanged<Track> onLoadOnlineLyrics;
   final VoidCallback onToggleLyrics;
+  final VoidCallback? onOpenArtist;
   final bool mobile;
   final bool wide;
+  final bool compactStage;
   final bool showLyrics;
   final double safeAreaHeight;
   final Widget? options;
@@ -652,33 +931,106 @@ class _NowPlayingState extends State<_NowPlaying> {
     final track = widget.track;
     final wide = widget.wide;
     final mobile = widget.mobile;
+    final compactStage = widget.compactStage;
     final showLyrics = widget.showLyrics && track != null;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final horizontal = wide ? 36.0 : (mobile ? 24.0 : 22.0);
         final height = constraints.maxHeight;
-        final available = constraints.maxWidth - horizontal * 2;
+        final compactWidth = wide && constraints.maxWidth < 760;
+        final horizontal = !wide
+            ? (mobile ? 24.0 : 22.0)
+            : (compactStage && showLyrics
+                  ? 52.0
+                  : (compactWidth ? 20.0 : 36.0));
+        // 矮横屏双栏将左栏整体起点右移至返回键（left: 14, width: 32 -> right: 46）右侧 50dp，
+        // 同时将中间栏距收窄至 18dp，消除屏幕中间过多留白。
+        final leftPadding = compactStage && !showLyrics ? 50.0 : horizontal;
+        final rightPadding = compactStage && !showLyrics ? 20.0 : horizontal;
+        final columnGap = compactStage
+            ? 18.0
+            : (compactWidth ? 24.0 : 44.0);
+        final available = constraints.maxWidth - leftPadding - rightPadding;
         final panelWidth =
-            (wide && !showLyrics ? (available - 44) * 0.44 : available).clamp(
-              0.0,
-              wide && showLyrics ? 680.0 : 420.0,
-            );
-        final artworkSize = panelWidth.clamp(
+            (wide && !showLyrics
+                    ? (available - columnGap) * (compactWidth ? 0.48 : 0.44)
+                    : available)
+                .clamp(
+                  0.0,
+                  wide && showLyrics ? 680.0 : 420.0,
+                );
+        final tabletColumns = widget.options != null;
+        // 矮横屏双栏压紧非封面区后把剩余高度最大化给封面，并避开左上 32×32（left: 14）悬浮返回键。
+        final maxClearArtworkWidth = compactStage && tabletColumns
+            ? math.max(
+                80.0,
+                panelWidth - 2 * math.max(0.0, 48.0 - leftPadding),
+              )
+            : panelWidth;
+        final artworkSize = maxClearArtworkWidth.clamp(
           0.0,
-          (height - 268).clamp(148.0, 420.0),
+          tabletColumns && compactStage
+              ? (height - 126).clamp(80.0, 420.0)
+              : (height - 268).clamp(148.0, 420.0),
         );
         final controls = PlayerControls(
           player: widget.player,
           library: widget.library,
           track: track,
           stage: true,
+          compactStage: compactStage,
           showStageVolume: !mobile,
         );
+        // 居中于右栏歌词正上方，去点号并沿用竖屏标题栏默认 Row 对齐与字号风格（歌手间距 8dp、限宽 1/3）。
+        Widget compactTrackHeader() => SizedBox(
+          height: 30,
+          child: LayoutBuilder(
+            builder: (context, heading) => Center(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: _ArtistLink(
+                      text: widget.title,
+                      compact: true,
+                      style: theme.textTheme.titleLarge?.copyWith(
+                        fontWeight: FontWeight.w800,
+                      ),
+                      onTap: widget.onOpenArtist,
+                    ),
+                  ),
+                  if (widget.artist.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsetsDirectional.only(start: 8),
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: heading.maxWidth / 3,
+                        ),
+                        child: _ArtistLink(
+                          text: widget.artist,
+                          compact: true,
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            color: colors.onSurfaceVariant,
+                          ),
+                          onTap: widget.onOpenArtist,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
         Widget artwork(double size) {
-          final cover = NowPlayingArtwork(
-            url: widget.artwork,
-            size: size,
-            onTap: track == null ? null : widget.onToggleLyrics,
+          final cover = ValueListenableBuilder<CoverBorderStyle>(
+            valueListenable: widget.player.nowPlayingCoverBorder,
+            builder: (context, borderStyle, _) => NowPlayingArtwork(
+              url: widget.artwork,
+              size: size,
+              framed: borderStyle == CoverBorderStyle.frame,
+              onTap: track == null ? null : widget.onToggleLyrics,
+            ),
           );
           return Center(
             child: mobile
@@ -729,37 +1081,47 @@ class _NowPlayingState extends State<_NowPlaying> {
                 )
               : panel;
         }
-        final tabletColumns = widget.options != null;
-        final optionInset = (height / 12).clamp(0.0, 12.0);
+        final optionInset = compactStage ? 2.0 : (height / 12).clamp(0.0, 12.0);
         final playerPanel = SizedBox(
           width: panelWidth,
           child: SingleChildScrollView(
             primary: false,
-            padding: tabletColumns
-                ? const EdgeInsets.only(top: 12)
-                : const EdgeInsets.symmetric(vertical: 12),
+            padding: compactStage
+                ? EdgeInsets.zero
+                : (tabletColumns
+                      ? const EdgeInsets.only(top: 12)
+                      : const EdgeInsets.symmetric(vertical: 12)),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (showLyrics)
+                if (showLyrics) ...[
+                  if (compactStage) ...[
+                    compactTrackHeader(),
+                    const SizedBox(height: 4),
+                  ],
                   SizedBox(
-                    height: (height - 270).clamp(150.0, 540.0),
+                    height: (height - (compactStage ? 106 : 270))
+                        .clamp(compactStage ? 96.0 : 150.0, 540.0),
                     child: _lyricPanel(track),
-                  )
-                else
+                  ),
+                ] else
                   artwork(artworkSize),
-                const SizedBox(height: 16),
+                SizedBox(height: compactStage ? 8 : 16),
                 controls,
               ],
             ),
           ),
         );
-        final lyricsInset = (height / 8).clamp(0.0, 16.0);
+        final lyricsInset = compactStage
+            ? 8.0
+            : (height / 8).clamp(0.0, 16.0);
         // 标题栏已占用顶部空间，右侧底部留出等量空间，让歌词对齐安全区中央。
-        // 极矮的分屏缩小这块留白，给歌词保留可视空间。
-        final titleInset = (widget.safeAreaHeight - height).clamp(0.0, height / 2);
+        // 矮横屏方案 A 将歌名移至右栏顶部，不再叠加底部补偿留白。
+        final titleInset = compactStage
+            ? 0.0
+            : (widget.safeAreaHeight - height).clamp(0.0, height / 2);
         return Padding(
-          padding: EdgeInsets.symmetric(horizontal: horizontal),
+          padding: EdgeInsets.only(left: leftPadding, right: rightPadding),
           child: wide && track != null && !showLyrics
               ? Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -768,12 +1130,18 @@ class _NowPlayingState extends State<_NowPlaying> {
                       SizedBox(
                         width: panelWidth,
                         child: Padding(
-                          padding: EdgeInsets.only(bottom: optionInset),
+                          // 矮横屏上下对称 2dp 留白，使左栏整组内容在安全区内垂直居中。
+                          padding: compactStage
+                              ? const EdgeInsets.symmetric(vertical: 2)
+                              : EdgeInsets.only(bottom: optionInset),
                           child: Column(
-                            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                            // 矮横屏整组垂直居中，避免宽度受限时 spaceEvenly 拉大控制行与操作栏间距。
+                            mainAxisAlignment: compactStage
+                                ? MainAxisAlignment.center
+                                : MainAxisAlignment.spaceEvenly,
                             children: [
                               // 留出封面顶部的空间，按钮上下各分到等量留白。
-                              const SizedBox(height: 8),
+                              if (!compactStage) const SizedBox(height: 8),
                               Flexible(
                                 child: Padding(
                                   padding: EdgeInsets.only(bottom: optionInset),
@@ -787,14 +1155,43 @@ class _NowPlayingState extends State<_NowPlaying> {
                       )
                     else
                       Center(child: playerPanel),
-                    const SizedBox(width: 44),
+                    SizedBox(width: columnGap),
                     Expanded(
-                      child: Padding(
-                        padding: tabletColumns
-                            ? EdgeInsets.only(top: lyricsInset, bottom: lyricsInset + titleInset)
-                            : const EdgeInsets.symmetric(vertical: 16),
-                        child: _lyricPanel(track, topPadding: tabletColumns ? 0 : 8),
-                      ),
+                      child: compactStage
+                          ? Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Padding(
+                                  // 方案 A：歌名/歌手居中于歌词区正上方（去点号，照搬竖屏默认对齐与字号风格），
+                                  // top: 5 + height: 30 与 top: 4 的 32×32（right: 14）悬浮「⋯」中线齐平，左右对称避让不重叠。
+                                  padding: EdgeInsets.fromLTRB(
+                                    math.max(0.0, 50.0 - rightPadding),
+                                    5,
+                                    math.max(0.0, 50.0 - rightPadding),
+                                    4,
+                                  ),
+                                  child: compactTrackHeader(),
+                                ),
+                                Expanded(
+                                  child: Padding(
+                                    padding: EdgeInsets.only(bottom: lyricsInset),
+                                    child: _lyricPanel(track, topPadding: 0),
+                                  ),
+                                ),
+                              ],
+                            )
+                          : Padding(
+                              padding: tabletColumns
+                                  ? EdgeInsets.only(
+                                      top: lyricsInset,
+                                      bottom: lyricsInset + titleInset,
+                                    )
+                                  : const EdgeInsets.symmetric(vertical: 16),
+                              child: _lyricPanel(
+                                track,
+                                topPadding: tabletColumns ? 0 : 8,
+                              ),
+                            ),
                     ),
                   ],
                 )
