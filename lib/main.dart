@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:audio_service/audio_service.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:just_audio_media_kit/just_audio_media_kit.dart';
 import 'package:path/path.dart' as p;
@@ -376,8 +377,10 @@ class EasyMusicApp extends StatelessWidget {
       theme: theme(Brightness.light),
       darkTheme: theme(Brightness.dark),
       themeMode: options.mode,
-      builder: (context, child) => BackgroundStyleScope(
-        style: options.background, blur: options.blur, child: child!,
+      builder: (context, child) => _LandscapeSystemUiSync(
+        child: BackgroundStyleScope(
+          style: options.background, blur: options.blur, child: child!,
+        ),
       ),
       home: player != null
           ? PlayerPage(
@@ -403,4 +406,78 @@ class EasyMusicApp extends StatelessWidget {
             ),
     );
   }
+}
+
+/// Android 横屏时自动隐藏状态栏（immersiveSticky），竖屏恢复 edgeToEdge，
+/// 并在切回前台（resumed）时重新同步横屏沉浸模式，避免系统栏残留。
+class _LandscapeSystemUiSync extends StatefulWidget {
+  const _LandscapeSystemUiSync({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_LandscapeSystemUiSync> createState() => _LandscapeSystemUiSyncState();
+}
+
+class _LandscapeSystemUiSyncState extends State<_LandscapeSystemUiSync>
+    with WidgetsBindingObserver {
+  SystemUiMode? _appliedMode;
+  bool _android = false;
+  bool _landscape = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _android = Theme.of(context).platform == TargetPlatform.android;
+    _landscape = MediaQuery.orientationOf(context) == Orientation.landscape;
+    _sync();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 切回前台且仍为横屏时重新同步沉浸模式，防止被系统手势或通知栏打断后状态栏常驻。
+    if (state == AppLifecycleState.resumed && _android && _landscape) {
+      _sync(force: true);
+    }
+  }
+
+  void _sync({bool force = false}) {
+    if (!_android) return;
+    final target = _landscape
+        ? SystemUiMode.immersiveSticky
+        : SystemUiMode.edgeToEdge;
+    if (!force && _appliedMode == target) return;
+    _appliedMode = target;
+    unawaited(
+      SystemChrome.setEnabledSystemUIMode(target).catchError((Object error) {
+        debugPrint('Could not update system UI mode: ${error.runtimeType}');
+      }),
+    );
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    if (_android && _appliedMode == SystemUiMode.immersiveSticky) {
+      _appliedMode = null;
+      unawaited(
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge)
+            .catchError((Object error) {
+              debugPrint(
+                'Could not restore system UI mode: ${error.runtimeType}',
+              );
+            }),
+      );
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

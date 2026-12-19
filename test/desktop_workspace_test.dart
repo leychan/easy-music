@@ -40,6 +40,7 @@ import 'package:easy_music/ui/search_page.dart';
 import 'package:easy_music/ui/settings_page.dart';
 import 'package:easy_music/ui/song_tile.dart';
 import 'package:easy_music/ui/workspace_page.dart';
+import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
 import 'package:flutter/rendering.dart' show OffsetLayer, RenderParagraph, RenderRepaintBoundary, ShaderMaskLayer;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1807,6 +1808,17 @@ void main() {
       safeAreaHeight: 350,
     );
 
+    // 横屏自动隐藏状态栏后（top: 0）：安全区多出 24dp，封面自然增至 248dp，顶部与 4 项垂直居中保持正常。
+    tester.view.padding = const FakeViewPadding(left: 48, right: 16, top: 0, bottom: 16);
+    await tester.pumpAndSettle();
+    expectCompactTwoColumn(
+      screenWidth: 860,
+      minCoverSize: 246,
+      safeAreaTop: 0,
+      safeAreaBottom: 374,
+      safeAreaHeight: 374,
+    );
+
     await tester.tap(moreButton);
     await tester.pumpAndSettle();
     expect(find.text('分享歌曲'), findsOneWidget);
@@ -2140,6 +2152,79 @@ void main() {
     await tester.pumpAndSettle();
     expect(frame, findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Android 横屏自动隐藏状态栏，竖屏恢复且去重，非 Android 不触发', (tester) async {
+    final modes = <String>[];
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'SystemChrome.setEnabledSystemUIMode') {
+        modes.add(call.arguments as String);
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    addTearDown(tester.view.reset);
+
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = const Size(390, 760);
+
+    // Android：竖屏 edgeToEdge -> 横屏 immersiveSticky -> 重复重建不重发 -> 回前台重同步 -> 竖屏恢复 edgeToEdge。
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    try {
+      await tester.pumpWidget(const EasyMusicApp(starting: true));
+      await tester.pump();
+      expect(modes, ['SystemUiMode.edgeToEdge']);
+
+      // 重复重建不重复调用 MethodChannel。
+      await tester.pumpWidget(const EasyMusicApp(starting: false));
+      await tester.pump();
+      expect(modes, ['SystemUiMode.edgeToEdge']);
+
+      tester.view.physicalSize = const Size(860, 390);
+      await tester.pump();
+      expect(modes, ['SystemUiMode.edgeToEdge', 'SystemUiMode.immersiveSticky']);
+
+      await tester.pumpWidget(const EasyMusicApp(starting: true));
+      await tester.pump();
+      expect(modes, ['SystemUiMode.edgeToEdge', 'SystemUiMode.immersiveSticky']);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(modes, [
+        'SystemUiMode.edgeToEdge',
+        'SystemUiMode.immersiveSticky',
+        'SystemUiMode.immersiveSticky',
+      ]);
+
+      tester.view.physicalSize = const Size(390, 760);
+      await tester.pump();
+      expect(modes, [
+        'SystemUiMode.edgeToEdge',
+        'SystemUiMode.immersiveSticky',
+        'SystemUiMode.immersiveSticky',
+        'SystemUiMode.edgeToEdge',
+      ]);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      debugDefaultTargetPlatformOverride = null;
+    }
+
+    // 非 Android（Linux）：竖屏与横屏均不触发 setEnabledSystemUIMode。
+    modes.clear();
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    try {
+      tester.view.physicalSize = const Size(390, 760);
+      await tester.pumpWidget(const EasyMusicApp(starting: true));
+      await tester.pump();
+      tester.view.physicalSize = const Size(860, 390);
+      await tester.pump();
+      expect(modes, isEmpty);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      debugDefaultTargetPlatformOverride = null;
+    }
   });
 
   testWidgets('Android 窄屏同时显示封面和可滚动歌词，底部播放控件固定', (tester) async {
