@@ -66,29 +66,10 @@ class DiffuseMenuButton<T> extends StatelessWidget {
     final items = itemBuilder(context);
     if (items.isEmpty) return;
     final beforeGuard = captureGuard?.call();
-    final localScope =
-        context.getInheritedWidgetOfExactType<BackgroundStyleScope>();
-    final navigatorScope = navigator.context
-        .getInheritedWidgetOfExactType<BackgroundStyleScope>();
-    // 仅当触发按钮位于嵌套 BackgroundStyleScope 内时才随路由透传，
-    // 常规全局 scope 下仍直接订阅根部外观变化，避免遮蔽实时切换。
-    final capturedBackground =
-        localScope != null && !identical(localScope, navigatorScope)
-            ? (style: localScope.style, blur: localScope.blur)
-            : null;
-    final selected = await navigator.push<({T value})>(
-      _DiffuseMenuRoute<T>(
-        anchor: anchor,
-        items: items,
-        textDirection: Directionality.of(context),
-        barrierLabel: MaterialLocalizations.of(context).menuDismissLabel,
-        capturedThemes: InheritedTheme.capture(
-          from: context,
-          to: navigator.context,
-        ),
-        capturedBackground: capturedBackground,
-        disableAnimations: MediaQuery.disableAnimationsOf(context),
-      ),
+    final selected = await showDiffuseMenuAt<T>(
+      context: context,
+      anchor: anchor,
+      items: items,
     );
     // 弹层返回时必须确认触发控件仍挂载，且最新挂载实例的身份令牌未变，避免失效 context 与过期动作。
     if (selected == null || !context.mounted) return;
@@ -351,6 +332,40 @@ class _DiffuseMenuLayoutDelegate extends SingleChildLayoutDelegate {
       anchor != oldDelegate.anchor ||
       padding != oldDelegate.padding ||
       textDirection != oldDelegate.textDirection;
+}
+
+/// 在指定锚点矩形弹出菜单浮层，供按钮点击和列表长按复用同一套路由与外观捕获逻辑。
+Future<({T value})?> showDiffuseMenuAt<T>({
+  required BuildContext context,
+  required Rect anchor,
+  required List<DiffuseMenuItem<T>> items,
+}) async {
+  if (items.isEmpty) return null;
+  final navigator = Navigator.of(context);
+  final localScope =
+      context.getInheritedWidgetOfExactType<BackgroundStyleScope>();
+  final navigatorScope = navigator.context
+      .getInheritedWidgetOfExactType<BackgroundStyleScope>();
+  // 仅当触发控件位于嵌套 BackgroundStyleScope 内时才随路由透传，
+  // 常规全局 scope 下仍直接订阅根部外观变化，避免遮蔽实时切换。
+  final capturedBackground =
+      localScope != null && !identical(localScope, navigatorScope)
+          ? (style: localScope.style, blur: localScope.blur)
+          : null;
+  return navigator.push<({T value})>(
+    _DiffuseMenuRoute<T>(
+      anchor: anchor,
+      items: items,
+      textDirection: Directionality.of(context),
+      barrierLabel: MaterialLocalizations.of(context).menuDismissLabel,
+      capturedThemes: InheritedTheme.capture(
+        from: context,
+        to: navigator.context,
+      ),
+      capturedBackground: capturedBackground,
+      disableAnimations: MediaQuery.disableAnimationsOf(context),
+    ),
+  );
 }
 
 Future<T?> showDiffuseMenuSheet<T>({

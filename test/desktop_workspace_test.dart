@@ -523,6 +523,10 @@ void main() {
     await tester.longPress(find.text('搜索命中的歌曲'));
     await tester.pumpAndSettle();
     expect(find.text('歌曲详情'), findsOneWidget);
+    expect(find.text('添加到队列'), findsOneWidget);
+    await tester.tap(find.text('歌曲详情'));
+    await tester.pumpAndSettle();
+    expect(find.text('歌曲详情'), findsOneWidget);
     expect(tester.getTopLeft(find.text('歌曲详情')), headingOrigin);
     expect(desktopSearch, findsNothing);
     expect(find.byType(BackButton), findsNothing);

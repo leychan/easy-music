@@ -427,8 +427,8 @@ class _NowPlayingStageState extends State<_NowPlayingStage>
                                 ? '显示封面'
                                 : (widget.mobile ? '展开歌词' : '显示歌词'),
                             isSelected: showLyrics,
-                            icon: const Icon(Icons.lyrics_outlined),
-                            selectedIcon: Icon(Icons.lyrics_rounded, color: colors.primary),
+                            icon: const LyricIcon(),
+                            selectedIcon: LyricIcon(selected: true, color: colors.primary),
                             style: widget.mobile && showLyrics
                                 ? IconButton.styleFrom(backgroundColor: buttonBackground)
                                 : null,

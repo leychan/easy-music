@@ -120,7 +120,7 @@ class DesktopPlayerBar extends StatelessWidget {
                         ),
                         IconButton(
                           tooltip: '歌词',
-                          icon: const Icon(Icons.lyrics_outlined, size: 20),
+                          icon: const LyricIcon(size: 20),
                           onPressed: track == null ? null : () => onOpen(showLyrics: true),
                         ),
                       ],

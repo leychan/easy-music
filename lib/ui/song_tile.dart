@@ -135,6 +135,7 @@ class SongTile extends StatelessWidget {
     this.onPlay,
     this.onPause,
     this.onLongPress,
+    this.onLongPressAt,
     this.trailing,
     this.selected = false,
     this.loading = false,
@@ -147,6 +148,8 @@ class SongTile extends StatelessWidget {
   final VoidCallback? onPlay;
   final VoidCallback? onPause;
   final VoidCallback? onLongPress;
+  /// 带长按落点坐标的回调（用于弹出菜单）；无坐标（如无障碍长按）时传入 null。
+  final void Function(Offset? globalPosition)? onLongPressAt;
   final Widget? trailing;
   final bool selected;
   final bool loading;
@@ -168,13 +171,12 @@ class SongTile extends StatelessWidget {
     final subtitleText = song.albumName.isEmpty ? artist : '$artist · ${song.albumName}';
     final actionColor = selected ? style.selectedActionColor : style.actionColor;
     // 用轻量自定义行替代 ListTile，避开其内部 4 个 AnimatedDefaultTextStyle 与 SafeArea 开销。
-    final row = Semantics(
-      selected: selected,
-      child: InkWell(
-        borderRadius: _radius,
-        onTap: onTap ?? onPlay,
-        onLongPress: onLongPress,
-        child: ConstrainedBox(
+    final longPressAt = onLongPressAt;
+    final inkWell = InkWell(
+      borderRadius: _radius,
+      onTap: onTap ?? onPlay,
+      onLongPress: longPressAt == null ? onLongPress : null,
+      child: ConstrainedBox(
           constraints: BoxConstraints(minHeight: style.minHeight),
           child: Padding(
             padding: _padding,
@@ -240,7 +242,21 @@ class SongTile extends StatelessWidget {
             ),
           ),
         ),
-      ),
+    );
+    final row = Semantics(
+      selected: selected,
+      onLongPress: longPressAt == null ? null : () => longPressAt(null),
+      // 仅在需要落点坐标时包一层 GestureDetector，保持普通行与无回调路径零额外节点开销。
+      child: longPressAt == null
+          ? inkWell
+          : GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onLongPressStart: (details) {
+                Feedback.forLongPress(context);
+                longPressAt(details.globalPosition);
+              },
+              child: inkWell,
+            ),
     );
     // 只有当前选中行才需要玻璃底板与独立透明 Material（让水波纹画在高亮上方），
     // 未选中行直接复用外层 Scaffold/面板的 Material，减少每行组件树深度。

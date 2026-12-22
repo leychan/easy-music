@@ -1121,7 +1121,19 @@ class _SongListPageState extends State<SongListPage> {
             onPause: playback.playing
                 ? () => runPlayerAction(context, () => widget.player.pauseTrack(song.id))
                 : null,
-            onLongPress: details,
+            onLongPressAt: (position) => unawaited(
+              SongMenu.show(
+                context,
+                song: song,
+                library: widget.library,
+                player: widget.player,
+                onDetails: details,
+                playlist: widget.playlist,
+                onChanged: widget.playlist != null && !reloadFavorites ? _load : null,
+                listVersion: _currentListIdentity,
+                globalPosition: position,
+              ),
+            ),
             trailing: trailing,
             resolvedCoverUrl: identical(song, initialSong) ? initialCoverUrl : null,
           );

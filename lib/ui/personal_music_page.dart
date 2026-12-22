@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -15,6 +17,7 @@ import 'discover_page.dart';
 import 'music_toast.dart';
 import 'now_playing.dart';
 import 'player_controls.dart' show runPlayerAction;
+import 'playlist_actions.dart';
 import 'song_tile.dart';
 import 'workspace_page.dart';
 
@@ -300,13 +303,22 @@ class _PersonalMusicPageState extends State<PersonalMusicPage> {
                             ? () => runPlayerAction(context, () => widget.player.pauseTrack(trackId))
                             : null,
                         trailing: _itemTrailing(context, item),
-                        onLongPress: item is Song
-                            ? () => openCatalogHit(
-                                context,
-                                CatalogHit.track(item),
-                                SearchType.song,
-                                widget.library,
-                                widget.player,
+                        onLongPressAt: item is Song
+                            ? (position) => unawaited(
+                                SongMenu.show(
+                                  context,
+                                  song: item,
+                                  library: widget.library,
+                                  player: widget.player,
+                                  onDetails: () => openCatalogHit(
+                                    context,
+                                    CatalogHit.track(item),
+                                    SearchType.song,
+                                    widget.library,
+                                    widget.player,
+                                  ),
+                                  globalPosition: position,
+                                ),
                               )
                             : null,
                       ),

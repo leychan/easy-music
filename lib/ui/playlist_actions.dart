@@ -120,7 +120,73 @@ class SongMenu extends StatelessWidget {
   /// 可选的所属列表代次读取器；弹层返回时联合账号、歌单与条目编号核对，覆盖列表刷新与槽位复用。
   final Object? Function()? listVersion;
 
-  Object _menuGuard() => (
+  /// 在指定全局坐标（或目标控件附近）弹出与三点按钮完全一致的歌曲操作菜单。
+  static Future<void> show(
+    BuildContext context, {
+    required Song song,
+    required MusicLibrary library,
+    required Playback player,
+    required VoidCallback onDetails,
+    Playlist? playlist,
+    VoidCallback? onChanged,
+    Object? Function()? listVersion,
+    Offset? globalPosition,
+  }) async {
+    final target = context.findRenderObject();
+    final overlay = Navigator.of(context).overlay?.context.findRenderObject();
+    if (overlay is! RenderBox) return;
+    // 长按优先从指针/手指落点弹出；无坐标（如无障碍长按）时退回歌曲行范围。
+    final Rect anchor;
+    if (globalPosition != null) {
+      anchor = overlay.globalToLocal(globalPosition) & Size.zero;
+    } else if (target is RenderBox) {
+      anchor = target.localToGlobal(Offset.zero, ancestor: overlay) & target.size;
+    } else {
+      return;
+    }
+    final items = _buildItems(
+      song: song,
+      library: library,
+      player: player,
+      playlist: playlist,
+    );
+    final beforeGuard = _guardFor(
+      song: song,
+      library: library,
+      playlist: playlist,
+      listVersion: listVersion,
+    );
+    final selected = await showDiffuseMenuAt<_SongAction>(
+      context: context,
+      anchor: anchor,
+      items: items,
+    );
+    if (selected == null || !context.mounted) return;
+    final afterGuard = _guardFor(
+      song: song,
+      library: library,
+      playlist: playlist,
+      listVersion: listVersion,
+    );
+    if (afterGuard != beforeGuard) return;
+    await _handleAction(
+      context,
+      selected.value,
+      song: song,
+      library: library,
+      player: player,
+      onDetails: onDetails,
+      playlist: playlist,
+      onChanged: onChanged,
+    );
+  }
+
+  static Object _guardFor({
+    required Song song,
+    required MusicLibrary library,
+    Playlist? playlist,
+    Object? Function()? listVersion,
+  }) => (
     library,
     library.currentSourceContext(),
     playlist?.id,
@@ -131,7 +197,38 @@ class SongMenu extends StatelessWidget {
     song.fileId,
   );
 
-  Future<void> _handle(BuildContext context, _SongAction action) async {
+  static List<DiffuseMenuItem<_SongAction>> _buildItems({
+    required Song song,
+    required MusicLibrary library,
+    required Playback player,
+    Playlist? playlist,
+  }) => [
+    const DiffuseMenuItem(value: _SongAction.details, child: Text('歌曲详情')),
+    const DiffuseMenuItem(value: _SongAction.queue, child: Text('添加到队列')),
+    DiffuseMenuItem(
+      value: library.isFavorite(song) ? _SongAction.unfavorite : _SongAction.favorite,
+      enabled: !library.favoriteBusy(song),
+      child: Text(library.isFavorite(song) ? '取消收藏' : '收藏歌曲'),
+    ),
+    const DiffuseMenuItem(value: _SongAction.add, child: Text('添加到歌单')),
+    if (playlist case final list?
+        when library.canEditPlaylist(list) && song.fileId > 0)
+      const DiffuseMenuItem(value: _SongAction.remove, child: Text('从当前歌单移除')),
+    const DiffuseMenuItem(value: _SongAction.share, child: Text('分享歌曲')),
+    if (player.nfc.canWrite)
+      const DiffuseMenuItem(value: _SongAction.writeNfc, child: Text('写入 NFC 贴纸')),
+  ];
+
+  static Future<void> _handleAction(
+    BuildContext context,
+    _SongAction action, {
+    required Song song,
+    required MusicLibrary library,
+    required Playback player,
+    required VoidCallback onDetails,
+    Playlist? playlist,
+    VoidCallback? onChanged,
+  }) async {
     if (!context.mounted) return;
     final notify = musicNoticeFor(context);
     try {
@@ -194,6 +291,24 @@ class SongMenu extends StatelessWidget {
     }
   }
 
+  Object _menuGuard() => _guardFor(
+    song: song,
+    library: library,
+    playlist: playlist,
+    listVersion: listVersion,
+  );
+
+  Future<void> _handle(BuildContext context, _SongAction action) => _handleAction(
+    context,
+    action,
+    song: song,
+    library: library,
+    player: player,
+    onDetails: onDetails,
+    playlist: playlist,
+    onChanged: onChanged,
+  );
+
   @override
   Widget build(BuildContext context) {
     final style = SongTileStyleScope.maybeOf(context);
@@ -206,22 +321,12 @@ class SongMenu extends StatelessWidget {
       disabledColor: style?.disabledActionColor,
       captureGuard: _menuGuard,
       onSelected: (action) => _handle(context, action),
-      itemBuilder: (_) => [
-        const DiffuseMenuItem(value: _SongAction.details, child: Text('歌曲详情')),
-        const DiffuseMenuItem(value: _SongAction.queue, child: Text('添加到队列')),
-        DiffuseMenuItem(
-          value: library.isFavorite(song) ? _SongAction.unfavorite : _SongAction.favorite,
-          enabled: !library.favoriteBusy(song),
-          child: Text(library.isFavorite(song) ? '取消收藏' : '收藏歌曲'),
-        ),
-        const DiffuseMenuItem(value: _SongAction.add, child: Text('添加到歌单')),
-        if (playlist case final list?
-            when library.canEditPlaylist(list) && song.fileId > 0)
-          const DiffuseMenuItem(value: _SongAction.remove, child: Text('从当前歌单移除')),
-        const DiffuseMenuItem(value: _SongAction.share, child: Text('分享歌曲')),
-        if (player.nfc.canWrite)
-          const DiffuseMenuItem(value: _SongAction.writeNfc, child: Text('写入 NFC 贴纸')),
-      ],
+      itemBuilder: (_) => _buildItems(
+        song: song,
+        library: library,
+        player: player,
+        playlist: playlist,
+      ),
     );
   }
 }

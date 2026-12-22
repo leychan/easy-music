@@ -180,7 +180,7 @@ class MiniPlayerBar extends StatelessWidget {
                   FavoriteButton.track(library: library, track: track),
                   IconButton(
                     tooltip: '歌词',
-                    icon: const Icon(Icons.lyrics_outlined, size: 21),
+                    icon: const LyricIcon(size: 21),
                     onPressed: track == null
                         ? null
                         : () => onOpen(showLyrics: true),

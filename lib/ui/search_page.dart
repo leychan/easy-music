@@ -642,7 +642,16 @@ class _SearchPageState extends State<SearchPage> {
         onPause: playback.playing
             ? () => runPlayerAction(context, () => widget.player.pauseTrack(song.id))
             : null,
-        onLongPress: open,
+        onLongPressAt: (position) => unawaited(
+          SongMenu.show(
+            context,
+            song: song,
+            library: widget.library,
+            player: widget.player,
+            onDetails: open,
+            globalPosition: position,
+          ),
+        ),
         trailing: trailing,
       ),
     );

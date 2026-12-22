@@ -264,6 +264,69 @@ class PlayerControls extends StatelessWidget {
 }
 
 /// 图标和提示文字反映当前模式，点击直接切换。
+/// 与相邻描边/实心图标权重一致的“词”字徽标图标，
+/// 复用 IconTheme 的尺寸与配色，自动适配禁用态、亮暗主题和不同尺寸播放栏。
+class LyricIcon extends StatelessWidget {
+  const LyricIcon({
+    super.key,
+    this.size,
+    this.color,
+    this.selected = false,
+  });
+
+  final double? size;
+  final Color? color;
+  final bool selected;
+
+  @override
+  Widget build(BuildContext context) {
+    final iconTheme = IconTheme.of(context);
+    final colors = Theme.of(context).colorScheme;
+    final dimension = size ?? iconTheme.size ?? 24.0;
+    final opacity = iconTheme.opacity ?? 1.0;
+    final baseColor = color ?? iconTheme.color ?? colors.onSurface;
+    final resolvedColor =
+        opacity < 1.0 ? baseColor.withValues(alpha: baseColor.a * opacity) : baseColor;
+    // 与 Material 图标的视觉留白对齐，并把描边厚度限制在清晰可读范围。
+    final badgeSize = dimension * 0.84;
+    final strokeWidth = (dimension * 0.075).clamp(1.3, 1.9);
+    final radius = BorderRadius.circular(badgeSize * 0.24);
+    final glyphColor = selected ? colors.onPrimary : resolvedColor;
+
+    return SizedBox.square(
+      dimension: dimension,
+      child: Center(
+        child: ExcludeSemantics(
+          child: Container(
+            width: badgeSize,
+            height: badgeSize,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: selected ? resolvedColor : null,
+              borderRadius: radius,
+              border: selected
+                  ? null
+                  : Border.all(color: resolvedColor, width: strokeWidth),
+            ),
+            child: Text(
+              '词',
+              // 图标内部文字不随系统字号缩放溢出边框，语义仍由外层 IconButton.tooltip 承担。
+              textScaler: TextScaler.noScaling,
+              style: TextStyle(
+                color: glyphColor,
+                fontSize: badgeSize * 0.62,
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                height: 1.0,
+                leadingDistribution: TextLeadingDistribution.even,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class PlaybackModeButton extends StatelessWidget {
   const PlaybackModeButton({
     super.key,
