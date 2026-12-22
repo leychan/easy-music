@@ -198,9 +198,7 @@ class _QualityButtonState extends State<QualityButton> {
           DiffuseMenuItem(
             value: quality,
             checked: preferred == quality,
-            child: Text(
-              quality == AudioQuality.high ? '高品（320 kbps）' : quality.label,
-            ),
+            child: Text(quality.label),
           ),
       ],
       child: Padding(

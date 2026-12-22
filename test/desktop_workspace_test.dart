@@ -2572,7 +2572,8 @@ void main() {
     expect(find.descendant(of: quality, matching: find.byIcon(Icons.high_quality_outlined)), findsOneWidget);
     await tester.tap(quality);
     await tester.pumpAndSettle();
-    expect(find.text('高品（320 kbps）'), findsOneWidget);
+    expect(find.text('高品'), findsOneWidget);
+    expect(find.textContaining('320 kbps'), findsNothing);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
 

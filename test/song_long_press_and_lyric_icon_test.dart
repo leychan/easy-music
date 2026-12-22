@@ -8,6 +8,8 @@ import 'package:easy_music/music/music_library.dart';
 import 'package:easy_music/music/song.dart';
 import 'package:easy_music/player/playback.dart';
 import 'package:easy_music/player/session_store.dart';
+import 'package:easy_music/player/track.dart';
+import 'package:easy_music/ui/now_playing.dart';
 import 'package:easy_music/ui/player_controls.dart';
 import 'package:easy_music/ui/playlist_actions.dart';
 import 'package:easy_music/ui/song_tile.dart';
@@ -243,5 +245,57 @@ void main() {
     } finally {
       semantics.dispose();
     }
+  });
+
+  testWidgets('NowPlayingPage 移动端激活歌词后按钮无圆圈底，仅保留实心“词”字徽标', (tester) async {
+    final store = SessionStore(':memory:');
+    final player = Playback(store);
+    final client = _emptyClient();
+    final account = _TestAccount(client);
+    final library = MusicLibrary(account, store: store);
+    addTearDown(() {
+      library.dispose();
+      account.dispose();
+      client.close();
+      store.close();
+    });
+
+    final track = Track(
+      id: 'kg:LYRICBG01',
+      title: '圆底测试曲',
+      artist: '歌手',
+      source: Uri.parse('https://example.com/test.mp3'),
+      lyrics: '[00:00.00]第一句歌词\n[00:05.00]第二句歌词',
+      duration: const Duration(seconds: 120),
+    );
+    player.tracks.value = [track];
+    player.playbackState.add(player.playbackState.value.copyWith(queueIndex: 0));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(platform: TargetPlatform.android),
+        home: NowPlayingPage(player: player, library: library),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    await tester.tap(find.byTooltip('展开歌词'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final buttonFinder = find.ancestor(
+      of: find.byTooltip('显示封面'),
+      matching: find.byType(IconButton),
+    );
+    final lyricsButton = tester.widget<IconButton>(buttonFinder);
+    expect(lyricsButton.isSelected, isTrue);
+    expect(lyricsButton.style, isNull);
+
+    final lyricIcon = tester.widget<LyricIcon>(
+      find.descendant(of: buttonFinder, matching: find.byType(LyricIcon)),
+    );
+    expect(lyricIcon.selected, isTrue);
+    expect(tester.takeException(), isNull);
   });
 }

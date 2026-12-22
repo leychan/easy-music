@@ -429,9 +429,6 @@ class _NowPlayingStageState extends State<_NowPlayingStage>
                             isSelected: showLyrics,
                             icon: const LyricIcon(),
                             selectedIcon: LyricIcon(selected: true, color: colors.primary),
-                            style: widget.mobile && showLyrics
-                                ? IconButton.styleFrom(backgroundColor: buttonBackground)
-                                : null,
                             onPressed: track == null ? null : toggleLyrics,
                           ),
                           PlaybackModeButton(
