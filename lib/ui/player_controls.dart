@@ -32,7 +32,34 @@ class PlayerControls extends StatelessWidget {
     this.stage = false,
     this.compactStage = false,
     this.showStageVolume = true,
+    this.showSeekBar = true,
   });
+
+  /// 手机矮横屏紧凑舞台下进度条、间隔与播控按钮行的固定高度，供播放页右栏精确对齐封面底边与播控行。
+  static const compactSeekBarHeight = 26.0;
+  static const compactSeekBarGap = 2.0;
+  static const compactPlayRowHeight = 44.0;
+
+  /// 复用同一套 mediaItem 订阅与 PlaybackSeekBar 构造逻辑，供通栏进度条与标准播控共用。
+  static Widget buildSeekBar({
+    required Playback player,
+    MusicLibrary? library,
+    Track? track,
+    bool stage = false,
+    bool compactStage = false,
+  }) => StreamBuilder<MediaItem?>(
+    stream: player.mediaItem,
+    initialData: player.mediaItem.value,
+    builder: (context, snapshot) => PlaybackSeekBar(
+      key: ValueKey(snapshot.data?.id),
+      player: player,
+      library: library,
+      track: track?.id == snapshot.data?.id ? track : null,
+      duration: snapshot.data?.duration,
+      stage: stage,
+      compactStage: compactStage,
+    ),
+  );
 
   final Playback player;
   final MusicLibrary? library;
@@ -45,6 +72,8 @@ class PlayerControls extends StatelessWidget {
   /// 手机矮横屏播放页使用的紧凑舞台模式：进度条时间改为内联，控制按钮同步缩小。
   final bool compactStage;
   final bool showStageVolume;
+  /// 矮横屏双栏将进度条抽为通栏时设为 false，避免左栏播控区重复渲染进度条。
+  final bool showSeekBar;
 
   @override
   Widget build(BuildContext context) {
@@ -85,21 +114,16 @@ class PlayerControls extends StatelessWidget {
                             ),
                           ),
                   ),
-                if (!compact)
-                  StreamBuilder<MediaItem?>(
-                    stream: player.mediaItem,
-                    initialData: player.mediaItem.value,
-                    builder: (context, snapshot) => PlaybackSeekBar(
-                      key: ValueKey(snapshot.data?.id),
-                      player: player,
-                      library: library,
-                      track: track?.id == snapshot.data?.id ? track : null,
-                      duration: snapshot.data?.duration,
-                      stage: stage,
-                      compactStage: compactStage,
-                    ),
+                if (!compact && showSeekBar)
+                  buildSeekBar(
+                    player: player,
+                    library: library,
+                    track: track,
+                    stage: stage,
+                    compactStage: compactStage,
                   ),
-                if (stage && compactStage) const SizedBox(height: 2),
+                if (stage && compactStage && showSeekBar)
+                  const SizedBox(height: compactSeekBarGap),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   mainAxisSize: MainAxisSize.min,
@@ -137,7 +161,9 @@ class PlayerControls extends StatelessWidget {
                           iconSize: iconSize,
                           style: stage && compactStage
                               ? IconButton.styleFrom(
-                                  minimumSize: const Size.square(44),
+                                  minimumSize: const Size.square(
+                                    compactPlayRowHeight,
+                                  ),
                                   padding: const EdgeInsets.all(3),
                                   tapTargetSize:
                                       MaterialTapTargetSize.shrinkWrap,
@@ -758,7 +784,7 @@ class _PlaybackSeekBarState extends State<PlaybackSeekBar> {
         leadingDistribution: TextLeadingDistribution.even,
       );
       return SizedBox(
-        height: 26,
+        height: PlayerControls.compactSeekBarHeight,
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [

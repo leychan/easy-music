@@ -19,6 +19,7 @@ class SyncedLyrics extends StatefulWidget {
     this.offset = Duration.zero,
     this.textAlign = TextAlign.center,
     this.stage = false,
+    this.compact = false,
     this.seekOnTap = false,
   });
   final Playback player;
@@ -27,6 +28,8 @@ class SyncedLyrics extends StatefulWidget {
   final Duration offset;
   final TextAlign textAlign;
   final bool stage;
+  /// 手机矮横屏双栏（stage && !showLyrics）使用的紧凑排版，收紧行距字号以对称容纳 7 行歌词。
+  final bool compact;
   final bool seekOnTap;
 
   @override
@@ -360,9 +363,13 @@ class _SyncedLyricsState extends State<SyncedLyrics>
   ) {
     final line = widget.lines[index];
     final stage = widget.stage;
+    final compact = stage && widget.compact;
     final colors = theme.colorScheme;
     final muted = colors.onSurfaceVariant;
     final highlight = stage ? colors.onSurface : colors.primary;
+    // 紧凑横屏双栏与竖屏统一字号（headlineMedium ≈ 28sp / titleLarge ≈ 22sp），
+    // 仅收紧行高与上下间距（height: 1.15、vertical: 5，7 行约 254dp ≤ 262dp），
+    // 兼顾清晰可读与对称显示 7 行歌词。
     final activeStyle = stage
         ? theme.textTheme.headlineMedium
         : theme.textTheme.titleLarge;
@@ -376,10 +383,12 @@ class _SyncedLyricsState extends State<SyncedLyrics>
           fontWeight: stage
               ? FontWeight.w800
               : (active ? FontWeight.w800 : FontWeight.w600),
-          height: stage ? 1.18 : null,
+          height: compact ? 1.15 : (stage ? 1.18 : null),
         );
     final label = Padding(
-      padding: EdgeInsets.symmetric(vertical: stage ? 13 : 7),
+      padding: EdgeInsets.symmetric(
+        vertical: compact ? 5 : (stage ? 13 : 7),
+      ),
       child: Column(
         crossAxisAlignment: _alignment,
         children: [

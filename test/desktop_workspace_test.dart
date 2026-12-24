@@ -17,6 +17,7 @@ import 'package:easy_music/player/audio_quality.dart';
 import 'package:easy_music/player/lyrics.dart';
 import 'package:easy_music/player/playback.dart';
 import 'package:easy_music/player/session_store.dart';
+import 'package:easy_music/player/stem_mixer.dart';
 import 'package:easy_music/player/track.dart';
 import 'package:easy_music/ui/app_background.dart';
 import 'package:easy_music/ui/app_dialog.dart';
@@ -1534,20 +1535,35 @@ void main() {
       ).first;
       final bottomGap = tester.getRect(page).bottom - safeBottom - tester.getRect(bar).bottom;
       if (compact) {
-        // 矮横屏紧凑舞台（安全区高 < 420）左栏整组垂直居中，顶/底留白对称且不贴边。
-        final topMargin = tester.getRect(artwork).top - safeTop;
-        expect(topMargin, closeTo(bottomGap, 1.5));
-        expect(bottomGap, greaterThanOrEqualTo(1.5));
+        // 改法 2 矮横屏紧凑舞台（安全区高 < 420）：左栏顶部保留 40dp 占位维持封面位置，
+        // 右栏歌词区 top/center/bottom 与封面严格齐平，操作栏与播放按钮中心 dy 齐平。
+        final barRect = tester.getRect(bar);
+        final artworkRect = tester.getRect(artwork);
+        final playRect = tester.getRect(find.byTooltip('播放'));
+        final lyricsRect = tester.getRect(lyrics);
+        expect(artworkRect.top - safeTop, closeTo(40.0, 1.5));
+        expect(lyricsRect.top, closeTo(artworkRect.top, 2.0));
+        expect(lyricsRect.center.dy, closeTo(artworkRect.center.dy, 2.0));
+        expect(lyricsRect.bottom, closeTo(artworkRect.bottom, 2.0));
+        expect(barRect.top, greaterThanOrEqualTo(lyricsRect.bottom));
+        expect(barRect.center.dx, closeTo(lyricsRect.center.dx, 1.5));
+        expect(barRect.center.dy, closeTo(playRect.center.dy, 2.0));
+        for (final option in ['展开歌词', '播放速度', '首选音质', '收藏歌曲']) {
+          final button = find.byTooltip(option).hitTestable();
+          expect(button, findsOneWidget);
+          expect(tester.getRect(button).left, greaterThanOrEqualTo(lyricsRect.left - 1));
+          expect(tester.getCenter(button).dy, closeTo(playRect.center.dy, 2.0));
+        }
       } else {
         final topGap = tester.getRect(bar).top - tester.getRect(playerViewport).bottom;
         expect(topGap, closeTo(bottomGap, 1));
         expect(bottomGap, greaterThan(4));
-      }
-      for (final option in ['展开歌词', '播放速度', '首选音质', '收藏歌曲']) {
-        final button = find.byTooltip(option).hitTestable();
-        expect(button, findsOneWidget);
-        expect(tester.getRect(button).right, lessThan(tester.getRect(lyrics).left));
-        expect(tester.getCenter(button).dy, greaterThan(tester.getRect(artwork).bottom));
+        for (final option in ['展开歌词', '播放速度', '首选音质', '收藏歌曲']) {
+          final button = find.byTooltip(option).hitTestable();
+          expect(button, findsOneWidget);
+          expect(tester.getRect(button).right, lessThan(tester.getRect(lyrics).left));
+          expect(tester.getCenter(button).dy, greaterThan(tester.getRect(artwork).bottom));
+        }
       }
     }
     expectLyricsCentered();
@@ -1727,61 +1743,73 @@ void main() {
       final optionBarRect = tester.getRect(
         find.ancestor(of: find.byTooltip('展开歌词'), matching: find.byType(Wrap)).first,
       );
-      final playerScroll = find.ancestor(
-        of: find.byType(PlayerControls),
-        matching: find.byType(SingleChildScrollView),
-      ).first;
-      final viewport = tester.getRect(playerScroll);
+      expect(seekBar, findsOneWidget);
       expect(artworkRect.right, lessThan(lyricsRect.left));
-      // 忽略左右非对称挖孔后：悬浮角标相对物理全屏对称，左栏进度条最左侧紧贴返回按钮右侧，中间栏距收窄至 18dp。
+      // 忽略左右非对称挖孔后：悬浮角标相对物理全屏对称；通栏进度条横跨左右两栏（left: 50dp 至 rightPadding: 20dp）。
+      final availableWidth = screenWidth - 70.0;
+      final compactWidth = screenWidth < 760.0;
+      final expectedPanelWidth =
+          ((availableWidth - 18.0) * (compactWidth ? 0.48 : 0.44)).clamp(0.0, 420.0);
       expect(backRect.left, closeTo(screenWidth - moreRect.right, 1.0));
+      expect(seekBarRect.left, closeTo(50.0, 1.0));
       expect(seekBarRect.left, greaterThanOrEqualTo(backRect.right));
       expect(seekBarRect.left - backRect.right, lessThanOrEqualTo(6.0));
-      expect(lyricsRect.left - viewport.right, closeTo(18.0, 1.0));
-      // 封面保持大尺寸且与下方进度条保留 8dp 视觉呼吸间距，且不与左上悬浮返回按钮碰撞。
-      expect(artworkRect.width, greaterThanOrEqualTo(minCoverSize));
+      expect(seekBarRect.right, closeTo(lyricsRect.right, 1.0));
+      expect(seekBarRect.right, closeTo(screenWidth - 20.0, 1.0));
+      expect(seekBarRect.width, greaterThan(expectedPanelWidth + 100.0));
+      // 封面保持大尺寸且与下方通栏进度条保留 8dp 视觉呼吸间距，且不与左上悬浮返回按钮碰撞。
+      expect(artworkRect.width, greaterThanOrEqualTo(minCoverSize - 0.01));
       expect(artworkRect.left, greaterThanOrEqualTo(backRect.right));
       expect(seekBarRect.top - artworkRect.bottom, closeTo(8, 1));
       // 方案 A：歌名/歌手水平居中于右栏歌词正上方（对齐居中歌词），歌手在歌名右侧 8dp 且受 heading.maxWidth / 3 约束，左右对称避让「⋯」。
       final headingMaxWidth = lyricsRect.width - 60.0;
       expect(titleRect.left, greaterThan(artworkRect.right));
-      expect(titleRect.bottom, lessThanOrEqualTo(lyricsRect.top + 4));
+      expect(titleRect.bottom, lessThanOrEqualTo(lyricsRect.top + 6));
       expect(headerCenterX, closeTo(lyricsRect.center.dx, 2.0));
       expect(artistRect.left - titleRect.right, closeTo(8.0, 1.0));
       expect(artistRect.width, lessThanOrEqualTo(headingMaxWidth / 3 + 0.5));
       expect(artistRect.right, lessThanOrEqualTo(moreRect.left));
-      // 进度条（26dp）、控制行（44dp）和底部操作栏按钮（38dp，未被 FittedBox 缩水）均达到舒适点按尺寸。
+      // 改法 2：顶栏歌名/歌手与 ← 返回 / ⋮ 更多垂直中线齐平；左栏顶部保留 40dp 占位维持封面位置不变，
+      // 右栏歌词区 top / center / bottom 三条水平线与左栏封面严格齐平。
+      expect(titleRect.center.dy, closeTo(backRect.center.dy, 1.5));
+      expect(titleRect.center.dy, closeTo(moreRect.center.dy, 1.5));
+      expect(artistRect.center.dy, closeTo(moreRect.center.dy, 1.5));
+      expect(artworkRect.top - safeAreaTop, closeTo(40.0, 1.5));
+      expect(lyricsRect.top, closeTo(artworkRect.top, 2.0));
+      expect(lyricsRect.center.dy, closeTo(artworkRect.center.dy, 2.0));
+      expect(lyricsRect.bottom, closeTo(artworkRect.bottom, 2.0));
+      expect(tester.widget<SyncedLyrics>(lyrics).compact, isTrue);
+      // 通栏进度条位于封面与歌词下方 8dp，底部操作栏与左栏 [⏮ ⏸ ⏭] 同行且垂直中线精确齐平。
+      expect(optionBarRect.top, greaterThanOrEqualTo(seekBarRect.bottom + 2));
+      expect(optionBarRect.left, greaterThanOrEqualTo(lyricsRect.left - 1));
+      expect(optionBarRect.right, lessThanOrEqualTo(screenWidth + 0.5));
+      expect(optionBarRect.center.dx, closeTo(lyricsRect.center.dx, 1.5));
+      expect(optionBarRect.center.dy, closeTo(playRect.center.dy, 2.0));
+      // 进度条（26dp）、控制行（44dp）和右栏底部操作栏按钮（38dp，未被 FittedBox 缩水）均达到舒适点按尺寸。
       expect(seekBarRect.height, closeTo(26, 1));
       expect(playRect.height, closeTo(44, 1));
       expect(tester.getSize(find.byTooltip('展开歌词')).height, closeTo(38, 1));
       expect(tester.getSize(find.byTooltip('首选音质')).height, closeTo(38, 1));
-      // 右侧歌词占据标题行下方全部剩余高度。
-      expect(lyricsRect.height, greaterThanOrEqualTo(safeAreaHeight - 50));
-      // 垂直居中校验：
-      // 1) 左栏整组（封面顶到操作栏底）在安全区内上下对称居中；
-      final topMargin = artworkRect.top - safeAreaTop;
-      final bottomMargin = safeAreaBottom - optionBarRect.bottom;
-      expect(topMargin, closeTo(bottomMargin, 2.0));
-      // 2) 上一首 / 播放 / 下一首垂直居中对齐；
+      // 右侧歌词与左侧封面严格等高。
+      expect(lyricsRect.height, closeTo(artworkRect.height, 2.0));
+      // 上一首 / 播放 / 下一首垂直居中对齐；
       expect(prevRect.center.dy, closeTo(playRect.center.dy, 1.0));
       expect(nextRect.center.dy, closeTo(playRect.center.dy, 1.0));
-      // 3) 进度条左时间 / 滑轨 / 右时间垂直居中对齐；
+      // 进度条左时间 / 滑轨 / 右时间垂直居中对齐；
       expect(leftTimeRect.center.dy, closeTo(sliderRect.center.dy, 1.5));
       expect(rightTimeRect.center.dy, closeTo(sliderRect.center.dy, 1.5));
-      // 4) 播放控制行在进度条与底部操作栏之间上下间距对称，且操作栏各按钮垂直居中对齐。
-      final aboveControls = playRect.top - seekBarRect.bottom;
-      final belowControls = optionBarRect.top - playRect.bottom;
-      expect(aboveControls, closeTo(belowControls, 2.0));
-      expect(artworkRect.top, greaterThanOrEqualTo(viewport.top - 1));
-      expect(playRect.bottom, lessThanOrEqualTo(viewport.bottom + 1));
+      // 封面与播控在顶栏占位下方完整可见，右栏底部操作栏各按钮与播放按钮垂直中线齐平。
+      expect(artworkRect.top, greaterThanOrEqualTo(safeAreaTop + 38));
+      expect(safeAreaBottom - playRect.bottom, closeTo(8.0, 1.5));
       for (final option in ['展开歌词', '播放速度', '首选音质', '收藏歌曲']) {
         final button = find.byTooltip(option).hitTestable();
         expect(button, findsOneWidget);
         expect(tester.getCenter(button).dy, closeTo(optionBarRect.center.dy, 1.5));
+        expect(tester.getCenter(button).dy, closeTo(playRect.center.dy, 2.0));
       }
     }
 
-    // 640×360 带非对称挖孔（left: 40, right: 24）：忽略左右挖孔后全屏对称，封面 210dp（预留 8dp 呼吸间距）。
+    // 640×360 带非对称挖孔（left: 40, right: 24）：忽略左右挖孔后全屏对称，封面 208dp（预留 8dp 呼吸间距）。
     expectCompactTwoColumn(
       screenWidth: 640,
       minCoverSize: 208,
@@ -1790,7 +1818,7 @@ void main() {
       safeAreaHeight: 336,
     );
 
-    // 800×360 带非对称挖孔（left: 48, right: 16）：忽略左右挖孔后全屏对称，封面 194dp。
+    // 800×360 带非对称挖孔（left: 48, right: 16）：忽略左右挖孔后全屏对称，封面 192dp。
     tester.view
       ..physicalSize = const Size(800, 360)
       ..padding = const FakeViewPadding(left: 48, right: 16, top: 24, bottom: 16);
@@ -1803,7 +1831,7 @@ void main() {
       safeAreaHeight: 320,
     );
 
-    // 860×390 带非对称挖孔（left: 48, right: 16）：忽略左右挖孔后全屏对称，封面 224dp。
+    // 860×390 带非对称挖孔（left: 48, right: 16）：忽略左右挖孔后全屏对称，封面 222dp。
     tester.view
       ..physicalSize = const Size(860, 390)
       ..padding = const FakeViewPadding(left: 48, right: 16, top: 24, bottom: 16);
@@ -1816,7 +1844,7 @@ void main() {
       safeAreaHeight: 350,
     );
 
-    // 横屏自动隐藏状态栏后（top: 0）：安全区多出 24dp，封面自然增至 248dp，顶部与 4 项垂直居中保持正常。
+    // 横屏自动隐藏状态栏后（top: 0）：安全区多出 24dp，封面自然增至 246dp，顶栏四元素齐平且底部对齐保持正常。
     tester.view.padding = const FakeViewPadding(left: 48, right: 16, top: 0, bottom: 16);
     await tester.pumpAndSettle();
     expectCompactTwoColumn(
@@ -1825,6 +1853,19 @@ void main() {
       safeAreaTop: 0,
       safeAreaBottom: 374,
       safeAreaHeight: 374,
+    );
+
+    // 880×390 无竖向挖孔沉浸横屏：封面 262dp 且顶部保留 40dp 占位，右栏底部操作栏与左栏播放按钮齐平。
+    tester.view
+      ..physicalSize = const Size(880, 390)
+      ..padding = FakeViewPadding.zero;
+    await tester.pumpAndSettle();
+    expectCompactTwoColumn(
+      screenWidth: 880,
+      minCoverSize: 262,
+      safeAreaTop: 0,
+      safeAreaBottom: 390,
+      safeAreaHeight: 390,
     );
 
     await tester.tap(moreButton);
@@ -1837,11 +1878,245 @@ void main() {
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
 
+    // 切换为全屏纯歌词模式（showLyrics == true）后，操作按钮回到页面底部，且歌词恢复非紧凑样式。
     await tester.tap(find.byTooltip('展开歌词'));
     await tester.pumpAndSettle();
     expect(artwork, findsNothing);
     expect(lyrics, findsOneWidget);
+    expect(tester.widget<SyncedLyrics>(lyrics).compact, isFalse);
     expect(playButton.hitTestable(), findsOneWidget);
+    final showCoverRect = tester.getRect(find.byTooltip('显示封面').hitTestable());
+    expect(showCoverRect.center.dy, greaterThan(tester.getRect(playButton).bottom));
+    expect(showCoverRect.center.dy, greaterThan(tester.getRect(lyrics).bottom));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Android 880×390 横屏双栏歌词与封面严格对齐且完整显示 7 行对称歌词', (tester) async {
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final account = Account();
+    final library = MusicLibrary(account);
+    final player = _LyricPlayback(store);
+    addTearDown(account.dispose);
+    addTearDown(library.dispose);
+    addTearDown(player.positions.close);
+    final lyricsText = [
+      for (var i = 1; i <= 10; i++)
+        '[00:${(i * 5).toString().padLeft(2, '0')}.00]第 $i 句',
+    ].join('\n');
+    await tester.runAsync(
+      () => player.addTracks([
+        Track(
+          id: 'kg:L7',
+          title: '七行歌词测试曲',
+          artist: '歌手',
+          duration: const Duration(minutes: 3),
+          source: Uri.parse('https://example.org/l7.mp3'),
+          lyrics: lyricsText,
+          artUri: Uri.parse('https://example.org/l7-cover.png'),
+        ),
+      ]),
+    );
+    // 定位到第 5 句（25s），上下应各完整显示 3 句（第 2–8 句，共 7 行）。
+    player.setPosition(const Duration(seconds: 26));
+
+    tester.view
+      ..physicalSize = const Size(880, 390)
+      ..devicePixelRatio = 1
+      ..padding = FakeViewPadding.zero;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPadding);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(useMaterial3: true, platform: TargetPlatform.android),
+        home: NowPlayingPage(player: player, library: library),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final artworkRect = tester.getRect(
+      find.byKey(const ValueKey('now-playing-artwork')),
+    );
+    final lyricsFinder = find.byType(SyncedLyrics);
+    final lyricsRect = tester.getRect(lyricsFinder);
+    final seekFinder = find.byType(PlaybackSeekBar);
+    expect(seekFinder, findsOneWidget);
+    final seekRect = tester.getRect(seekFinder);
+    final playRect = tester.getRect(find.byTooltip('播放'));
+    final barRect = tester.getRect(
+      find.ancestor(of: find.byTooltip('展开歌词'), matching: find.byType(Wrap)).first,
+    );
+
+    // 通栏进度条横跨左右两栏（x: 50..860，宽 810dp），明显大于左栏宽（348.5dp）。
+    expect(seekRect.left, closeTo(50.0, 1.0));
+    expect(seekRect.right, closeTo(lyricsRect.right, 1.0));
+    expect(seekRect.width, closeTo(810.0, 1.0));
+    expect(seekRect.width, greaterThan(400.0));
+    // 封面与歌词区域 top / center / bottom 三线齐平。
+    expect(lyricsRect.top, closeTo(artworkRect.top, 2.0));
+    expect(lyricsRect.center.dy, closeTo(artworkRect.center.dy, 2.0));
+    expect(lyricsRect.bottom, closeTo(artworkRect.bottom, 2.0));
+    expect(barRect.center.dy, closeTo(playRect.center.dy, 2.0));
+    expect(tester.widget<SyncedLyrics>(lyricsFinder).compact, isTrue);
+
+    // 视口内完整显示第 2–8 句共 7 行（3 上 + 第 5 句当前 + 3 下），无硬裁切；
+    // 且字号与竖屏保持一致（headlineMedium / titleLarge）。
+    final theme = Theme.of(tester.element(lyricsFinder));
+    final activeTextFinder = find.text('第 5 句');
+    final inactiveTextFinder = find.text('第 4 句');
+    expect(
+      tester.widget<Text>(activeTextFinder).style?.fontSize,
+      theme.textTheme.headlineMedium?.fontSize,
+    );
+    expect(
+      tester.widget<Text>(inactiveTextFinder).style?.fontSize,
+      theme.textTheme.titleLarge?.fontSize,
+    );
+    expect(tester.widget<Text>(activeTextFinder).style?.height, 1.15);
+    expect(tester.widget<Text>(inactiveTextFinder).style?.height, 1.15);
+    final activeTextRect = tester.getRect(activeTextFinder);
+    expect(activeTextRect.center.dy, closeTo(lyricsRect.center.dy, 2.0));
+    for (var i = 2; i <= 8; i++) {
+      final lineFinder = find.text('第 $i 句');
+      expect(lineFinder, findsOneWidget, reason: '第 $i 句应已构建');
+      final rect = tester.getRect(lineFinder);
+      expect(
+        rect.top,
+        greaterThanOrEqualTo(lyricsRect.top),
+        reason: '第 $i 句顶部不应被裁切',
+      );
+      expect(
+        rect.bottom,
+        lessThanOrEqualTo(lyricsRect.bottom),
+        reason: '第 $i 句底部不应被裁切',
+      );
+    }
+    expect(tester.takeException(), isNull);
+
+    // 切到全屏纯歌词模式后恢复默认非紧凑排版，且进度条回到单栏 PlayerControls 内（wide && showLyrics 限宽 680dp）。
+    await tester.tap(find.byTooltip('展开歌词'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SyncedLyrics>(lyricsFinder).compact, isFalse);
+    expect(find.byType(PlaybackSeekBar), findsOneWidget);
+    expect(
+      find.ancestor(
+        of: find.byType(PlaybackSeekBar),
+        matching: find.byType(PlayerControls),
+      ),
+      findsOneWidget,
+    );
+    expect(tester.getRect(find.byType(PlaybackSeekBar)).width, closeTo(680.0, 1.0));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Android 740×360 紧凑横屏双栏 6/7 按钮均在右栏歌词下方与播控齐平且无溢出', (tester) async {
+    final store = SessionStore(':memory:');
+    addTearDown(store.close);
+    final account = Account();
+    final library = MusicLibrary(account);
+    final player = _CompactStemTestPlayer(store);
+    addTearDown(account.dispose);
+    addTearDown(library.dispose);
+    addTearDown(player.stemMixer.dispose);
+    await tester.runAsync(
+      () => player.addTracks([
+        Track(
+          id: 'kg:C1',
+          title: '紧凑横屏测试曲',
+          artist: '歌手',
+          duration: const Duration(minutes: 3, seconds: 45),
+          source: Uri.parse('https://example.org/compact.mp3'),
+          lyrics: '[00:00.00]第一句歌词\n[00:05.00]第二句歌词',
+          artUri: Uri.parse('https://example.org/compact-cover.png'),
+        ),
+      ]),
+    );
+
+    tester.view
+      ..physicalSize = const Size(740, 360)
+      ..devicePixelRatio = 1
+      ..padding = FakeViewPadding.zero;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPadding);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(useMaterial3: true, platform: TargetPlatform.android),
+        home: NowPlayingPage(player: player, library: library),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Future<void> expectButtonsBelowLyrics({required bool withStem}) async {
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final artworkRect = tester.getRect(
+        find.byKey(const ValueKey('now-playing-artwork')),
+      );
+      final lyricsRect = tester.getRect(find.byType(SyncedLyrics));
+      final playRect = tester.getRect(find.byTooltip('播放'));
+      final barRect = tester.getRect(
+        find.ancestor(of: find.byTooltip('展开歌词'), matching: find.byType(Wrap)).first,
+      );
+      final seekFinder = find.byType(PlaybackSeekBar);
+      expect(seekFinder, findsOneWidget);
+      final seekRect = tester.getRect(seekFinder);
+      expect(artworkRect.top, closeTo(40.0, 1.5));
+      expect(lyricsRect.top, closeTo(artworkRect.top, 2.0));
+      expect(lyricsRect.center.dy, closeTo(artworkRect.center.dy, 2.0));
+      expect(lyricsRect.bottom, closeTo(artworkRect.bottom, 2.0));
+      expect(seekRect.left, closeTo(50.0, 1.0));
+      expect(seekRect.right, closeTo(lyricsRect.right, 1.0));
+      expect(barRect.top, greaterThanOrEqualTo(seekRect.bottom + 2));
+      expect(barRect.left, greaterThanOrEqualTo(lyricsRect.left - 1));
+      expect(barRect.right, lessThanOrEqualTo(740.5));
+      expect(barRect.center.dx, closeTo(lyricsRect.center.dx, 1.5));
+      expect(barRect.center.dy, closeTo(playRect.center.dy, 1.5));
+      final expectedTooltips = [
+        '展开歌词',
+        '播放速度',
+        '首选音质',
+        '收藏歌曲',
+        '播放队列',
+        if (withStem) '人声 / 伴奏',
+      ];
+      expect(
+        find.byTooltip('人声 / 伴奏'),
+        withStem ? findsOneWidget : findsNothing,
+      );
+      for (final tooltip in expectedTooltips) {
+        final button = find.byTooltip(tooltip).hitTestable();
+        expect(button, findsOneWidget);
+        expect(tester.getRect(button).left, greaterThanOrEqualTo(lyricsRect.left - 1));
+        expect(tester.getCenter(button).dy, closeTo(playRect.center.dy, 1.5));
+      }
+      expect(tester.takeException(), isNull);
+    }
+
+    // 6 按钮（关闭人声/伴奏按钮）。
+    player.setShowStemMixButton(false);
+    await expectButtonsBelowLyrics(withStem: false);
+
+    // 7 按钮（开启人声/伴奏按钮）。
+    player.setShowStemMixButton(true);
+    await expectButtonsBelowLyrics(withStem: true);
+
+    // 切换全屏纯歌词模式后，操作按钮仍位于底部。
+    await tester.tap(find.byTooltip('展开歌词'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('now-playing-artwork')), findsNothing);
+    final playRect = tester.getRect(find.byTooltip('播放').hitTestable());
+    expect(
+      tester.getCenter(find.byTooltip('显示封面').hitTestable()).dy,
+      greaterThan(playRect.bottom),
+    );
+    expect(
+      tester.getCenter(find.byTooltip('人声 / 伴奏').hitTestable()).dy,
+      greaterThan(playRect.bottom),
+    );
     expect(tester.takeException(), isNull);
   });
 
@@ -3656,4 +3931,14 @@ class _InitializingAccount extends Account {
     _ready = true;
     notifyListeners();
   }
+}
+
+/// 仅供紧凑横屏双栏 7 按钮布局测试使用的分轨按钮桩实现。
+class _CompactStemTestPlayer extends Playback {
+  _CompactStemTestPlayer(super.store);
+
+  final _mixer = StemMixer(onPlayback: (_) {}, onError: (_) {});
+
+  @override
+  StemMixer get stemMixer => _mixer;
 }

@@ -472,9 +472,12 @@ class _NowPlayingStageState extends State<_NowPlayingStage>
                                         ),
                                       )
                                     : stageTheme.iconButtonTheme,
-                                // 矮横屏方案 A 左侧操作栏固定单行 40dp，搭配紧凑版音质/倍速按钮避免被 FittedBox 缩水。
+                                // 矮横屏双栏将操作栏移至右栏歌词正下方，固定单行与左栏播控按钮行等高居中，
+                                // 搭配紧凑版音质/倍速按钮避免被 FittedBox 缩水。
                                 child: SizedBox(
-                                  height: compactStage ? 40 : null,
+                                  height: compactStage
+                                      ? PlayerControls.compactPlayRowHeight
+                                      : null,
                                   child: FittedBox(
                                     fit: BoxFit.scaleDown,
                                     child: Wrap(
@@ -965,12 +968,27 @@ class _NowPlayingState extends State<_NowPlaying> {
                 panelWidth - 2 * math.max(0.0, 48.0 - leftPadding),
               )
             : panelWidth;
+        // 矮横屏左栏顶部保留与原顶栏操作栏等高的 40dp 占位，底部预留 lyricsInset(8dp) 与播控区
+        // (8 + compactSeekBarHeight + compactSeekBarGap + compactPlayRowHeight = 80dp)，合计 128dp。
+        const compactControlsGap = 8.0;
+        const compactHeaderHeight = 40.0;
+        const compactLyricsBottomSpacer =
+            compactControlsGap +
+            PlayerControls.compactSeekBarHeight +
+            PlayerControls.compactSeekBarGap;
         final artworkSize = maxClearArtworkWidth.clamp(
           0.0,
           tabletColumns && compactStage
-              ? (height - 126).clamp(80.0, 420.0)
+              ? (height -
+                        compactHeaderHeight -
+                        compactLyricsBottomSpacer -
+                        PlayerControls.compactPlayRowHeight -
+                        8.0)
+                    .clamp(80.0, 420.0)
               : (height - 268).clamp(148.0, 420.0),
         );
+        final useCompactFullWidthSeekBar =
+            compactStage && wide && track != null && !showLyrics;
         final controls = PlayerControls(
           player: widget.player,
           library: widget.library,
@@ -978,6 +996,7 @@ class _NowPlayingState extends State<_NowPlaying> {
           stage: true,
           compactStage: compactStage,
           showStageVolume: !mobile,
+          showSeekBar: !useCompactFullWidthSeekBar,
         );
         // 居中于右栏歌词正上方，去点号并沿用竖屏标题栏默认 Row 对齐与字号风格（歌手间距 8dp、限宽 1/3）。
         Widget compactTrackHeader() => SizedBox(
@@ -1103,7 +1122,7 @@ class _NowPlayingState extends State<_NowPlaying> {
                   ),
                 ] else
                   artwork(artworkSize),
-                SizedBox(height: compactStage ? 8 : 16),
+                SizedBox(height: compactStage ? compactControlsGap : 16),
                 controls,
               ],
             ),
@@ -1119,7 +1138,96 @@ class _NowPlayingState extends State<_NowPlaying> {
             : (widget.safeAreaHeight - height).clamp(0.0, height / 2);
         return Padding(
           padding: EdgeInsets.only(left: leftPadding, right: rightPadding),
-          child: wide && track != null && !showLyrics
+          child: useCompactFullWidthSeekBar
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // 上半部分左右双栏：左栏 40dp 占位 + 封面，右栏 40dp 歌名 + 7 行紧凑歌词，
+                    // 确保封面与歌词的 top / center / bottom 三条水平线精确齐平。
+                    Expanded(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          SizedBox(
+                            width: panelWidth,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                // 左栏顶部保留与右栏歌名区等高的 40dp 空白占位，使封面不顶到屏幕最上方。
+                                const SizedBox(height: compactHeaderHeight),
+                                Expanded(
+                                  child: Align(
+                                    alignment: Alignment.center,
+                                    child: artwork(artworkSize),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          SizedBox(width: columnGap),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Padding(
+                                  // 歌名/歌手居中于歌词区正上方，top: 5 + height: 30 + bottom: 5 = 40dp，
+                                  // 与左栏顶部占位严格等高，且歌名垂直中线与右上 32×32（top: 4）悬浮「⋯」齐平。
+                                  padding: EdgeInsets.fromLTRB(
+                                    math.max(0.0, 50.0 - rightPadding),
+                                    5,
+                                    math.max(0.0, 50.0 - rightPadding),
+                                    5,
+                                  ),
+                                  child: compactTrackHeader(),
+                                ),
+                                Expanded(
+                                  child: _lyricPanel(
+                                    track,
+                                    topPadding: 0,
+                                    compact: true,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: compactControlsGap),
+                    // 通栏进度条横跨封面与歌词两栏（leftPadding 到 rightPadding），
+                    // 直接复用 PlayerControls.buildSeekBar 并填补右栏歌词下方原有的 36dp 留白。
+                    PlayerControls.buildSeekBar(
+                      player: widget.player,
+                      library: widget.library,
+                      track: track,
+                      stage: true,
+                      compactStage: true,
+                    ),
+                    const SizedBox(height: PlayerControls.compactSeekBarGap),
+                    // 底部双栏控制行：左栏仅播控 [⏮ ⏸ ⏭]，右栏 optionBar，
+                    // 同高 44dp 且共享 bottom: lyricsInset(8dp)，保证垂直中线精确齐平。
+                    Padding(
+                      padding: EdgeInsets.only(bottom: lyricsInset),
+                      child: SizedBox(
+                        height: PlayerControls.compactPlayRowHeight,
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            SizedBox(
+                              width: panelWidth,
+                              child: Center(child: controls),
+                            ),
+                            SizedBox(width: columnGap),
+                            Expanded(
+                              child: widget.options ?? const SizedBox.shrink(),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                )
+              : wide && track != null && !showLyrics
               ? Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -1127,18 +1235,12 @@ class _NowPlayingState extends State<_NowPlaying> {
                       SizedBox(
                         width: panelWidth,
                         child: Padding(
-                          // 矮横屏上下对称 2dp 留白，使左栏整组内容在安全区内垂直居中。
-                          padding: compactStage
-                              ? const EdgeInsets.symmetric(vertical: 2)
-                              : EdgeInsets.only(bottom: optionInset),
+                          padding: EdgeInsets.only(bottom: optionInset),
                           child: Column(
-                            // 矮横屏整组垂直居中，避免宽度受限时 spaceEvenly 拉大控制行与操作栏间距。
-                            mainAxisAlignment: compactStage
-                                ? MainAxisAlignment.center
-                                : MainAxisAlignment.spaceEvenly,
+                            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                             children: [
                               // 留出封面顶部的空间，按钮上下各分到等量留白。
-                              if (!compactStage) const SizedBox(height: 8),
+                              const SizedBox(height: 8),
                               Flexible(
                                 child: Padding(
                                   padding: EdgeInsets.only(bottom: optionInset),
@@ -1154,41 +1256,18 @@ class _NowPlayingState extends State<_NowPlaying> {
                       Center(child: playerPanel),
                     SizedBox(width: columnGap),
                     Expanded(
-                      child: compactStage
-                          ? Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Padding(
-                                  // 方案 A：歌名/歌手居中于歌词区正上方（去点号，照搬竖屏默认对齐与字号风格），
-                                  // top: 5 + height: 30 与 top: 4 的 32×32（right: 14）悬浮「⋯」中线齐平，左右对称避让不重叠。
-                                  padding: EdgeInsets.fromLTRB(
-                                    math.max(0.0, 50.0 - rightPadding),
-                                    5,
-                                    math.max(0.0, 50.0 - rightPadding),
-                                    4,
-                                  ),
-                                  child: compactTrackHeader(),
-                                ),
-                                Expanded(
-                                  child: Padding(
-                                    padding: EdgeInsets.only(bottom: lyricsInset),
-                                    child: _lyricPanel(track, topPadding: 0),
-                                  ),
-                                ),
-                              ],
-                            )
-                          : Padding(
-                              padding: tabletColumns
-                                  ? EdgeInsets.only(
-                                      top: lyricsInset,
-                                      bottom: lyricsInset + titleInset,
-                                    )
-                                  : const EdgeInsets.symmetric(vertical: 16),
-                              child: _lyricPanel(
-                                track,
-                                topPadding: tabletColumns ? 0 : 8,
-                              ),
-                            ),
+                      child: Padding(
+                        padding: tabletColumns
+                            ? EdgeInsets.only(
+                                top: lyricsInset,
+                                bottom: lyricsInset + titleInset,
+                              )
+                            : const EdgeInsets.symmetric(vertical: 16),
+                        child: _lyricPanel(
+                          track,
+                          topPadding: tabletColumns ? 0 : 8,
+                        ),
+                      ),
                     ),
                   ],
                 )
@@ -1198,7 +1277,11 @@ class _NowPlayingState extends State<_NowPlaying> {
     );
   }
 
-  Widget _lyricPanel(Track track, {double topPadding = 8}) => GestureDetector(
+  Widget _lyricPanel(
+    Track track, {
+    double topPadding = 8,
+    bool compact = false,
+  }) => GestureDetector(
     behavior: HitTestBehavior.opaque,
     // 展开时轻点歌词回到封面，长按和右键仍打开歌词选项。
     onTap: widget.showLyrics ? widget.onToggleLyrics : null,
@@ -1221,6 +1304,7 @@ class _NowPlayingState extends State<_NowPlaying> {
               trackId: track.id,
               lines: _lyrics,
               stage: true,
+              compact: compact,
             ),
           ),
   );
